@@ -1,0 +1,29 @@
+[Unit]
+Description=OGS Web Integrity Sentinel - Anti-Defacement Monitoring Service
+After=network.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ogs-sentinel
+Group=ogs-sentinel
+WorkingDirectory=/home/ogs-sentinel/htdocs/sentinel.ogs.it
+EnvironmentFile=/home/ogs-sentinel/htdocs/sentinel.ogs.it/.env
+Environment="PATH=/home/ogs-sentinel/htdocs/sentinel.ogs.it/.venv/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="PLAYWRIGHT_BROWSERS_PATH=/home/ogs-sentinel/.cache/ms-playwright"
+
+# Usare --workers 1 affinché APScheduler esegua un solo scheduler centrale senza job duplicati
+ExecStart=/home/ogs-sentinel/htdocs/sentinel.ogs.it/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --proxy-headers --forwarded-allow-ips="127.0.0.1"
+
+Restart=always
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=30
+
+# Hardening di base
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

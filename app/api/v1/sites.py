@@ -1,0 +1,182 @@
+"""REST API v1 endpoints for MonitoredSite CRUD and immediate scan triggering."""
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response, status
+from sqlalchemy import desc, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.core.security import AuthenticatedUser, get_current_user, require_roles
+from app.models.domain import MonitoredSite, ScanExecution
+from app.schemas.site import (
+    ScanTriggerResponse,
+    SiteCreate,
+    SiteResponse,
+    SiteUpdate,
+)
+from app.services.scanner_service import create_scan_execution, execute_scan_background
+from app.services.scheduler import sentinel_scheduler
+
+router = APIRouter(prefix="/sites", tags=["Monitored Sites"])
+
+
+def _enrich_site_response(db: Session, site: MonitoredSite) -> SiteResponse:
+    """Attach the latest ScanExecution summary fields to a MonitoredSite response."""
+    latest_scan = db.execute(
+        select(ScanExecution)
+        .where(ScanExecution.site_id == site.id)
+        .order_by(desc(ScanExecution.id))
+        .limit(1)
+    ).scalar_one_or_none()
+
+    return SiteResponse(
+        id=site.id,
+        name=site.name,
+        root_url=site.root_url,
+        is_active=site.is_active,
+        scan_interval_minutes=site.scan_interval_minutes,
+        max_pages=site.max_pages,
+        crawl_depth=site.crawl_depth,
+        diff_threshold=site.diff_threshold,
+        last_scan_at=site.last_scan_at,
+        created_at=site.created_at,
+        last_scan_id=latest_scan.id if latest_scan else None,
+        last_scan_status=latest_scan.status if latest_scan else None,
+        last_overall_verdict=latest_scan.overall_verdict if latest_scan else None,
+        last_pages_scanned=latest_scan.pages_scanned if latest_scan else None,
+    )
+
+
+@router.get("", response_model=list[SiteResponse])
+def list_sites(
+    db: Session = Depends(get_db),
+    _: AuthenticatedUser = Depends(get_current_user),
+) -> list[SiteResponse]:
+    """List all monitored institutional sites with their latest scan status."""
+    sites = db.execute(select(MonitoredSite).order_by(MonitoredSite.id.asc())).scalars().all()
+    return [_enrich_site_response(db, site) for site in sites]
+
+
+@router.post("", response_model=SiteResponse, status_code=status.HTTP_201_CREATED)
+def create_site(
+    payload: SiteCreate,
+    db: Session = Depends(get_db),
+    _: AuthenticatedUser = Depends(require_roles(["Admin", "Operator"])),
+) -> SiteResponse:
+    """Register a new monitored website and schedule periodic integrity checks."""
+    site = MonitoredSite(
+        name=payload.name.strip(),
+        root_url=payload.root_url,
+        is_active=payload.is_active,
+        scan_interval_minutes=payload.scan_interval_minutes,
+        max_pages=payload.max_pages,
+        crawl_depth=payload.crawl_depth,
+        diff_threshold=payload.diff_threshold,
+    )
+    db.add(site)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"A monitored site with root_url '{payload.root_url}' already exists.",
+        ) from exc
+
+    db.refresh(site)
+    sentinel_scheduler.sync_site_job(site)
+    return _enrich_site_response(db, site)
+
+
+@router.patch("/{site_id}", response_model=SiteResponse)
+def update_site(
+    site_id: int,
+    payload: SiteUpdate,
+    db: Session = Depends(get_db),
+    _: AuthenticatedUser = Depends(require_roles(["Admin", "Operator"])),
+) -> SiteResponse:
+    """Update configuration of an existing monitored website."""
+    site = db.execute(
+        select(MonitoredSite).where(MonitoredSite.id == site_id)
+    ).scalar_one_or_none()
+    if site is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"MonitoredSite {site_id} not found.",
+        )
+
+    update_data = payload.model_dump(exclude_unset=True)
+    for field_name, value in update_data.items():
+        if field_name == "name" and isinstance(value, str):
+            value = value.strip()
+        setattr(site, field_name, value)
+
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Duplicate root_url conflict.",
+        ) from exc
+
+    db.refresh(site)
+    sentinel_scheduler.sync_site_job(site)
+    return _enrich_site_response(db, site)
+
+
+@router.delete("/{site_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_site(
+    site_id: int,
+    db: Session = Depends(get_db),
+    _: AuthenticatedUser = Depends(require_roles(["Admin"])),
+) -> Response:
+    """Delete a monitored site along with all associated baselines, scans, and results."""
+    site = db.execute(
+        select(MonitoredSite).where(MonitoredSite.id == site_id)
+    ).scalar_one_or_none()
+    if site is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"MonitoredSite {site_id} not found.",
+        )
+
+    sentinel_scheduler.remove_site_job(site.id)
+    db.delete(site)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post(
+    "/{site_id}/scan",
+    response_model=ScanTriggerResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def trigger_site_scan(
+    site_id: int,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(require_roles(["Admin", "Operator"])),
+) -> ScanTriggerResponse:
+    """Start an asynchronous multi-language scan in background and immediately return scan_id."""
+    site = db.execute(
+        select(MonitoredSite).where(MonitoredSite.id == site_id)
+    ).scalar_one_or_none()
+    if site is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"MonitoredSite {site_id} not found.",
+        )
+
+    trigger_source = "api" if current_user.auth_method == "api_key" else "manual"
+    scan = create_scan_execution(db=db, site=site, triggered_by=trigger_source)
+    background_tasks.add_task(execute_scan_background, scan.id)
+
+    return ScanTriggerResponse(
+        scan_id=scan.id,
+        site_id=site.id,
+        status=scan.status,
+        triggered_by=scan.triggered_by,
+        languages_used=list(scan.languages_used or []),
+        message="Scansione avviata in background.",
+    )

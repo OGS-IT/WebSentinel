@@ -1,0 +1,434 @@
+/**
+ * OGS Web Integrity Sentinel - Alpine.js SPA Controller
+ * Consumes exclusively /api/v1/* endpoints.
+ */
+function sentinelApp() {
+  return {
+    user: null,
+    authLoading: true,
+    view: "dashboard", // 'dashboard' | 'history' | 'scan_detail'
+
+    sites: [],
+    selectedSite: null,
+    triggeringSiteId: null,
+
+    scanHistory: {
+      site_id: null,
+      site_name: "",
+      site_root_url: "",
+      page: 1,
+      page_size: 15,
+      total: 0,
+      items: [],
+    },
+
+    scanDetail: null,
+    selectedPageResult: null,
+    activeTextTab: "diff",
+    artifactLines: [],
+    loadingArtifactText: false,
+    approvingBaseline: false,
+    artifactCacheBuster: Date.now(),
+    pollTimer: null,
+
+    siteModalOpen: false,
+    editingSiteId: null,
+    savingSite: false,
+    siteForm: {
+      name: "",
+      root_url: "",
+      is_active: true,
+      scan_interval_minutes: 60,
+      max_pages: 15,
+      crawl_depth: 2,
+      diff_threshold: 2.0,
+    },
+
+    toasts: [],
+
+    get isAdmin() {
+      return Boolean(this.user && Array.isArray(this.user.roles) && this.user.roles.includes("Admin"));
+    },
+
+    get canManage() {
+      if (!this.user || !Array.isArray(this.user.roles)) return false;
+      return this.user.roles.includes("Admin") || this.user.roles.includes("Operator");
+    },
+
+    get activeSitesCount() {
+      return this.sites.filter((s) => s.is_active).length;
+    },
+
+    get openAlertsCount() {
+      return this.sites.filter(
+        (s) => s.last_overall_verdict === "ALERT" || s.last_overall_verdict === "WARNING"
+      ).length;
+    },
+
+    get latestGlobalScanLabel() {
+      const timestamps = this.sites
+        .map((s) => s.last_scan_at)
+        .filter((dt) => Boolean(dt))
+        .sort()
+        .reverse();
+      return timestamps.length > 0 ? this.formatDateTime(timestamps[0]) : "Nessuna scansione";
+    },
+
+    async init() {
+      await this.fetchCurrentUser();
+      if (this.user) {
+        await this.loadSites();
+      }
+    },
+
+    notify(message, type = "info") {
+      const id = Date.now() + Math.random();
+      this.toasts.push({ id, message, type });
+      setTimeout(() => {
+        this.dismissToast(id);
+      }, 5000);
+    },
+
+    dismissToast(id) {
+      this.toasts = this.toasts.filter((t) => t.id !== id);
+    },
+
+    async apiFetch(url, options = {}) {
+      const response = await fetch(url, {
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          ...(options.headers || {}),
+        },
+        ...options,
+      });
+
+      if (response.status === 401) {
+        this.user = null;
+        throw new Error("Sessione non autenticata o scaduta.");
+      }
+
+      if (response.status === 204) {
+        return null;
+      }
+
+      const contentType = response.headers.get("content-type") || "";
+      if (!response.ok) {
+        let errDetail = `Errore HTTP ${response.status}`;
+        if (contentType.includes("application/json")) {
+          const errJson = await response.json();
+          errDetail = errJson.detail || errDetail;
+        }
+        throw new Error(errDetail);
+      }
+
+      if (contentType.includes("application/json")) {
+        return await response.json();
+      }
+      return await response.text();
+    },
+
+    async fetchCurrentUser() {
+      this.authLoading = true;
+      try {
+        this.user = await this.apiFetch("/api/v1/auth/me");
+      } catch (_) {
+        this.user = null;
+      } finally {
+        this.authLoading = false;
+      }
+    },
+
+    async logout() {
+      try {
+        await this.apiFetch("/api/v1/auth/logout", { method: "POST" });
+        this.user = null;
+        this.stopPolling();
+        this.notify("Logout effettuato.", "info");
+      } catch (err) {
+        this.notify(err.message, "error");
+      }
+    },
+
+    stopPolling() {
+      if (this.pollTimer) {
+        clearInterval(this.pollTimer);
+        this.pollTimer = null;
+      }
+    },
+
+    async goDashboard() {
+      this.stopPolling();
+      this.view = "dashboard";
+      this.selectedPageResult = null;
+      await this.loadSites();
+    },
+
+    async loadSites() {
+      try {
+        this.sites = await this.apiFetch("/api/v1/sites");
+      } catch (err) {
+        this.notify(err.message, "error");
+      }
+    },
+
+    openSiteModal(site) {
+      if (site) {
+        this.editingSiteId = site.id;
+        this.siteForm = {
+          name: site.name,
+          root_url: site.root_url,
+          is_active: site.is_active,
+          scan_interval_minutes: site.scan_interval_minutes,
+          max_pages: site.max_pages,
+          crawl_depth: site.crawl_depth,
+          diff_threshold: site.diff_threshold,
+        };
+      } else {
+        this.editingSiteId = null;
+        this.siteForm = {
+          name: "",
+          root_url: "",
+          is_active: true,
+          scan_interval_minutes: 60,
+          max_pages: 15,
+          crawl_depth: 2,
+          diff_threshold: 2.0,
+        };
+      }
+      this.siteModalOpen = true;
+    },
+
+    async saveSite() {
+      this.savingSite = true;
+      try {
+        if (this.editingSiteId) {
+          await this.apiFetch(`/api/v1/sites/${this.editingSiteId}`, {
+            method: "PATCH",
+            body: JSON.stringify(this.siteForm),
+          });
+          this.notify("Configurazione sito aggiornata.", "success");
+        } else {
+          await this.apiFetch("/api/v1/sites", {
+            method: "POST",
+            body: JSON.stringify(this.siteForm),
+          });
+          this.notify("Nuovo sito istituzionale aggiunto al monitoraggio.", "success");
+        }
+        this.siteModalOpen = false;
+        await this.loadSites();
+      } catch (err) {
+        this.notify(err.message, "error");
+      } finally {
+        this.savingSite = false;
+      }
+    },
+
+    async deleteSite(site) {
+      if (!confirm(`Confermi l'eliminazione del sito "${site.name}" e di tutto lo storico scansioni?`)) {
+        return;
+      }
+      try {
+        await this.apiFetch(`/api/v1/sites/${site.id}`, { method: "DELETE" });
+        this.notify(`Sito "${site.name}" eliminato.`, "info");
+        await this.loadSites();
+      } catch (err) {
+        this.notify(err.message, "error");
+      }
+    },
+
+    async triggerScan(site) {
+      this.triggeringSiteId = site.id;
+      try {
+        const res = await this.apiFetch(`/api/v1/sites/${site.id}/scan`, {
+          method: "POST",
+        });
+        this.notify(
+          `Scansione #${res.scan_id} avviata (lingue: ${res.languages_used.join(", ")}).`,
+          "success"
+        );
+        await this.openScanDetail(res.scan_id, site);
+      } catch (err) {
+        this.notify(err.message, "error");
+      } finally {
+        this.triggeringSiteId = null;
+      }
+    },
+
+    async openSiteHistory(site, page = 1) {
+      this.stopPolling();
+      if (site) {
+        this.selectedSite = site;
+      }
+      if (!this.selectedSite) return;
+
+      this.view = "history";
+      this.selectedPageResult = null;
+      try {
+        this.scanHistory = await this.apiFetch(
+          `/api/v1/sites/${this.selectedSite.id}/scans?page=${page}&page_size=${this.scanHistory.page_size}`
+        );
+      } catch (err) {
+        this.notify(err.message, "error");
+      }
+    },
+
+    async changeHistoryPage(newPage) {
+      if (newPage < 1) return;
+      await this.openSiteHistory(this.selectedSite, newPage);
+    },
+
+    async openScanDetail(scanId, site = null) {
+      this.stopPolling();
+      if (site) {
+        this.selectedSite = site;
+      }
+      this.view = "scan_detail";
+      this.selectedPageResult = null;
+      await this.fetchScanDetailData(scanId);
+
+      if (this.scanDetail && this.scanDetail.status === "RUNNING") {
+        this.pollTimer = setInterval(async () => {
+          await this.fetchScanDetailData(scanId);
+          if (!this.scanDetail || this.scanDetail.status !== "RUNNING") {
+            this.stopPolling();
+          }
+        }, 3000);
+      }
+    },
+
+    async refreshScanDetail() {
+      if (!this.scanDetail) return;
+      await this.fetchScanDetailData(this.scanDetail.id);
+    },
+
+    async fetchScanDetailData(scanId) {
+      try {
+        const data = await this.apiFetch(`/api/v1/scans/${scanId}`);
+        this.scanDetail = data;
+        if (!this.selectedSite) {
+          this.selectedSite = {
+            id: data.site_id,
+            name: data.site_name,
+            root_url: data.site_root_url,
+          };
+        }
+        if (this.selectedPageResult) {
+          const updatedRow = data.page_results.find((r) => r.id === this.selectedPageResult.id);
+          if (updatedRow) {
+            this.selectedPageResult = updatedRow;
+          }
+        }
+      } catch (err) {
+        this.stopPolling();
+        this.notify(err.message, "error");
+      }
+    },
+
+    async inspectPageResult(row) {
+      this.selectedPageResult = row;
+      this.artifactCacheBuster = Date.now();
+      await this.loadArtifactText(row.id, "diff");
+    },
+
+    async loadArtifactText(pageResultId, artifactType) {
+      this.activeTextTab = artifactType;
+      this.loadingArtifactText = true;
+      try {
+        const text = await this.apiFetch(
+          `/api/v1/artifacts/${pageResultId}/${artifactType}?source=current`
+        );
+        this.artifactLines = String(text || "").split(/\r?\n/);
+      } catch (err) {
+        this.artifactLines = [`[Errore caricamento artefatto: ${err.message}]`];
+      } finally {
+        this.loadingArtifactText = false;
+      }
+    },
+
+    async approveBaseline(row) {
+      if (
+        !confirm(
+          `Confermi di voler promuovere lo stato attuale di "${row.page_url}" (${row.language}) come nuova baseline approvata?`
+        )
+      ) {
+        return;
+      }
+      this.approvingBaseline = true;
+      try {
+        const res = await this.apiFetch(`/api/v1/scans/pages/${row.id}/approve-baseline`, {
+          method: "POST",
+        });
+        this.notify(res.message, "success");
+        this.artifactCacheBuster = Date.now();
+        await this.fetchScanDetailData(this.scanDetail.id);
+      } catch (err) {
+        this.notify(err.message, "error");
+      } finally {
+        this.approvingBaseline = false;
+      }
+    },
+
+    verdictBadgeClass(verdict) {
+      switch (verdict) {
+        case "CLEAN":
+        case "COHERENT":
+          return "bg-emerald-50 text-emerald-700 border-emerald-200";
+        case "WARNING":
+        case "SUSPICIOUS":
+          return "bg-amber-50 text-amber-800 border-amber-300";
+        case "ALERT":
+        case "DEFACED":
+          return "bg-rose-50 text-rose-700 border-rose-300";
+        case "RUNNING":
+          return "bg-sky-50 text-sky-700 border-sky-200";
+        default:
+          return "bg-slate-100 text-slate-600 border-slate-200";
+      }
+    },
+
+    diffLineClass(line) {
+      if (line.startsWith("+++") || line.startsWith("---")) {
+        return "text-slate-500 font-semibold";
+      }
+      if (line.startsWith("+")) {
+        return "diff-line-add";
+      }
+      if (line.startsWith("-")) {
+        return "diff-line-del";
+      }
+      if (line.startsWith("@@")) {
+        return "diff-line-hunk";
+      }
+      return "diff-line-ctx";
+    },
+
+    formatDateTime(isoString) {
+      if (!isoString) return "Mai";
+      const normalized = isoString.endsWith("Z") ? isoString : `${isoString}Z`;
+      const date = new Date(normalized);
+      if (Number.isNaN(date.getTime())) return isoString;
+      return date.toLocaleString("it-IT", {
+        day: "2-digit",
+        month: "2-digit",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      });
+    },
+
+    formatDuration(startIso, endIso) {
+      if (!startIso) return "-";
+      const start = new Date(startIso.endsWith("Z") ? startIso : `${startIso}Z`).getTime();
+      const end = endIso
+        ? new Date(endIso.endsWith("Z") ? endIso : `${endIso}Z`).getTime()
+        : Date.now();
+      const seconds = Math.max(0, Math.round((end - start) / 1000));
+      if (seconds < 60) return `${seconds}s`;
+      const mins = Math.floor(seconds / 60);
+      const rem = seconds % 60;
+      return `${mins}m ${rem}s`;
+    },
+  };
+}

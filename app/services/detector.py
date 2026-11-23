@@ -1,0 +1,199 @@
+"""Tier 1 Heuristic Diff Engine: SHA-256, SequenceMatcher, unified_diff, external domains, and pHash."""
+
+import difflib
+import hashlib
+import logging
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlparse
+
+import imagehash
+from PIL import Image
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.models.domain import MonitoredSite, PageBaseline, utcnow
+from app.services.crawler import MANDATORY_LANGUAGES, CrawledPageArtifact
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class HeuristicEvaluation:
+    """Outcome of Tier 1 comparison between a captured page and its stored baseline."""
+
+    is_baseline_created: bool = False
+    heuristic_changed: bool = False
+    diff_ratio: float = 0.0
+    visual_diff_distance: int | None = None
+    diff_patch_path: str | None = None
+    diff_patch_text: str | None = None
+    new_external_domains: list[str] = field(default_factory=list)
+    should_invoke_llm: bool = False
+    llm_trigger_reason: str | None = None
+
+
+def compute_sha256(text: str) -> str:
+    """Return hex-encoded SHA-256 digest of normalized text."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def extract_external_domains_from_normalized(normalized_text: str) -> set[str]:
+    """Parse the [EXTERNAL_LINKS] section from normalized.txt and return unique hostnames."""
+    domains: set[str] = set()
+    in_section = False
+    for line in normalized_text.splitlines():
+        stripped = line.strip()
+        if stripped == "[EXTERNAL_LINKS]":
+            in_section = True
+            continue
+        if in_section:
+            if not stripped or stripped == "(none)":
+                continue
+            parsed = urlparse(stripped)
+            if parsed.netloc:
+                domains.add(parsed.netloc.lower())
+    return domains
+
+
+def compute_visual_phash_distance(
+    baseline_screenshot_path: str,
+    current_screenshot_path: str,
+) -> int | None:
+    """Compute perceptual hash (pHash) Hamming distance between two PNG screenshots."""
+    try:
+        base_file = Path(baseline_screenshot_path)
+        curr_file = Path(current_screenshot_path)
+        if not base_file.exists() or not curr_file.exists():
+            return None
+        with Image.open(base_file) as img_base, Image.open(curr_file) as img_curr:
+            hash_base = imagehash.phash(img_base)
+            hash_curr = imagehash.phash(img_curr)
+            return int(hash_base - hash_curr)
+    except Exception as exc:
+        logger.warning("Unable to compute visual pHash distance: %s", exc)
+        return None
+
+
+def evaluate_page_against_baseline(
+    db: Session,
+    site: MonitoredSite,
+    artifact: CrawledPageArtifact,
+) -> HeuristicEvaluation:
+    """Compare a crawled page artifact against PageBaseline or create initial baseline."""
+    current_hash = compute_sha256(artifact.normalized_text)
+
+    baseline = db.execute(
+        select(PageBaseline).where(
+            PageBaseline.site_id == site.id,
+            PageBaseline.page_url == artifact.page_url,
+            PageBaseline.language == artifact.language,
+        )
+    ).scalar_one_or_none()
+
+    # Case 1: No baseline yet -> create initial baseline automatically
+    if baseline is None:
+        new_baseline = PageBaseline(
+            site_id=site.id,
+            page_url=artifact.page_url,
+            language=artifact.language,
+            content_hash=current_hash,
+            normalized_text_path=artifact.normalized_text_path,
+            raw_html_path=artifact.raw_html_path,
+            screenshot_path=artifact.screenshot_path,
+            approved_by="system-auto",
+            updated_at=utcnow(),
+        )
+        db.add(new_baseline)
+        db.commit()
+
+        # If this is one of the 2 randomly sampled languages, send to Tier 2 LLM
+        # to detect potential language-specific cloaking even on first observation.
+        is_random_lang = artifact.language not in MANDATORY_LANGUAGES
+        return HeuristicEvaluation(
+            is_baseline_created=True,
+            heuristic_changed=False,
+            diff_ratio=0.0,
+            visual_diff_distance=0,
+            diff_patch_path=None,
+            diff_patch_text=None,
+            new_external_domains=[],
+            should_invoke_llm=is_random_lang,
+            llm_trigger_reason="initial_random_language_cloaking_check"
+            if is_random_lang
+            else None,
+        )
+
+    # Case 2: Baseline exists -> compare SHA-256, SequenceMatcher diff, external domains, pHash
+    baseline_text = ""
+    baseline_text_file = Path(baseline.normalized_text_path)
+    if baseline_text_file.exists():
+        baseline_text = baseline_text_file.read_text(encoding="utf-8")
+
+    visual_distance = compute_visual_phash_distance(
+        baseline.screenshot_path, artifact.screenshot_path
+    )
+
+    if current_hash == baseline.content_hash:
+        return HeuristicEvaluation(
+            is_baseline_created=False,
+            heuristic_changed=False,
+            diff_ratio=0.0,
+            visual_diff_distance=visual_distance,
+            diff_patch_path=None,
+            diff_patch_text=None,
+            new_external_domains=[],
+            should_invoke_llm=False,
+            llm_trigger_reason=None,
+        )
+
+    baseline_lines = baseline_text.splitlines()
+    current_lines = artifact.normalized_text.splitlines()
+
+    matcher = difflib.SequenceMatcher(None, baseline_lines, current_lines)
+    similarity = matcher.ratio()
+    diff_ratio = round((1.0 - similarity) * 100.0, 4)
+
+    diff_lines = list(
+        difflib.unified_diff(
+            baseline_lines,
+            current_lines,
+            fromfile=f"baseline ({baseline.language})",
+            tofile=f"current ({artifact.language})",
+            lineterm="",
+        )
+    )
+    diff_patch_text = "\n".join(diff_lines) + ("\n" if diff_lines else "")
+
+    artifact_dir = Path(artifact.normalized_text_path).parent
+    diff_patch_file = artifact_dir / "diff.patch"
+    diff_patch_file.write_text(diff_patch_text, encoding="utf-8")
+    diff_patch_posix = diff_patch_file.as_posix()
+
+    baseline_domains = extract_external_domains_from_normalized(baseline_text)
+    current_domains = extract_external_domains_from_normalized(artifact.normalized_text)
+    new_external_domains = sorted(current_domains - baseline_domains)
+
+    threshold_exceeded = diff_ratio >= site.diff_threshold
+    has_new_external_domains = len(new_external_domains) > 0
+    heuristic_changed = threshold_exceeded or has_new_external_domains
+
+    reasons: list[str] = []
+    if threshold_exceeded:
+        reasons.append(
+            f"diff_ratio ({diff_ratio:.2f}%) >= threshold ({site.diff_threshold:.2f}%)"
+        )
+    if has_new_external_domains:
+        reasons.append(f"new_external_domains={new_external_domains}")
+
+    return HeuristicEvaluation(
+        is_baseline_created=False,
+        heuristic_changed=heuristic_changed,
+        diff_ratio=diff_ratio,
+        visual_diff_distance=visual_distance,
+        diff_patch_path=diff_patch_posix,
+        diff_patch_text=diff_patch_text,
+        new_external_domains=new_external_domains,
+        should_invoke_llm=heuristic_changed,
+        llm_trigger_reason="; ".join(reasons) if reasons else None,
+    )

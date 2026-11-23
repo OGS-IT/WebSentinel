@@ -1,0 +1,347 @@
+"""REST API v1 endpoints for scan history, scan inspection, baseline approval, and artifacts."""
+
+from pathlib import Path
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import FileResponse, PlainTextResponse, Response
+from sqlalchemy import desc, func, select
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.core.security import AuthenticatedUser, get_current_user, require_roles
+from app.models.domain import (
+    MonitoredSite,
+    PageBaseline,
+    ScanExecution,
+    ScanPageResult,
+    utcnow,
+)
+from app.schemas.scan import (
+    BaselineApproveResponse,
+    PaginatedScansResponse,
+    ScanDetailResponse,
+    ScanPageResultResponse,
+    ScanSummaryResponse,
+)
+from app.services.detector import compute_sha256
+from app.services.scanner_service import compute_overall_verdict
+
+router = APIRouter(tags=["Scans & Artifacts"])
+
+
+@router.get("/sites/{site_id}/scans", response_model=PaginatedScansResponse)
+def list_site_scans(
+    site_id: int,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=15, ge=1, le=100),
+    db: Session = Depends(get_db),
+    _: AuthenticatedUser = Depends(get_current_user),
+) -> PaginatedScansResponse:
+    """Return paginated scan execution history for a monitored site."""
+    site = db.execute(
+        select(MonitoredSite).where(MonitoredSite.id == site_id)
+    ).scalar_one_or_none()
+    if site is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"MonitoredSite {site_id} not found.",
+        )
+
+    total = (
+        db.execute(
+            select(func.count(ScanExecution.id)).where(ScanExecution.site_id == site_id)
+        ).scalar()
+        or 0
+    )
+
+    offset = (page - 1) * page_size
+    scans = (
+        db.execute(
+            select(ScanExecution)
+            .where(ScanExecution.site_id == site_id)
+            .order_by(desc(ScanExecution.id))
+            .offset(offset)
+            .limit(page_size)
+        )
+        .scalars()
+        .all()
+    )
+
+    return PaginatedScansResponse(
+        site_id=site.id,
+        site_name=site.name,
+        site_root_url=site.root_url,
+        page=page,
+        page_size=page_size,
+        total=total,
+        items=[ScanSummaryResponse.model_validate(s) for s in scans],
+    )
+
+
+@router.get("/scans/{scan_id}", response_model=ScanDetailResponse)
+def get_scan_detail(
+    scan_id: int,
+    db: Session = Depends(get_db),
+    _: AuthenticatedUser = Depends(get_current_user),
+) -> ScanDetailResponse:
+    """Return full details of a scan execution along with all analyzed page/language rows."""
+    scan = db.execute(
+        select(ScanExecution).where(ScanExecution.id == scan_id)
+    ).scalar_one_or_none()
+    if scan is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"ScanExecution {scan_id} not found.",
+        )
+
+    site = db.execute(
+        select(MonitoredSite).where(MonitoredSite.id == scan.site_id)
+    ).scalar_one()
+
+    baselines = (
+        db.execute(select(PageBaseline).where(PageBaseline.site_id == scan.site_id))
+        .scalars()
+        .all()
+    )
+    baseline_map: dict[tuple[str, str], PageBaseline] = {
+        (b.page_url, b.language): b for b in baselines
+    }
+
+    raw_results = (
+        db.execute(
+            select(ScanPageResult)
+            .where(ScanPageResult.scan_id == scan.id)
+            .order_by(ScanPageResult.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+
+    enriched_results: list[ScanPageResultResponse] = []
+    for item in raw_results:
+        matched_baseline = baseline_map.get((item.page_url, item.language))
+        enriched_results.append(
+            ScanPageResultResponse(
+                id=item.id,
+                scan_id=item.scan_id,
+                page_url=item.page_url,
+                language=item.language,
+                http_status=item.http_status,
+                is_baseline_created=item.is_baseline_created,
+                heuristic_changed=item.heuristic_changed,
+                diff_ratio=item.diff_ratio,
+                visual_diff_distance=item.visual_diff_distance,
+                llm_invoked=item.llm_invoked,
+                llm_verdict=item.llm_verdict,
+                llm_risk_score=item.llm_risk_score,
+                llm_reasoning=item.llm_reasoning,
+                llm_anomalies=item.llm_anomalies,
+                raw_html_path=item.raw_html_path,
+                normalized_text_path=item.normalized_text_path,
+                screenshot_path=item.screenshot_path,
+                diff_patch_path=item.diff_patch_path,
+                has_baseline=matched_baseline is not None,
+                baseline_updated_at=matched_baseline.updated_at if matched_baseline else None,
+                baseline_approved_by=matched_baseline.approved_by if matched_baseline else None,
+                created_at=item.created_at,
+            )
+        )
+
+    return ScanDetailResponse(
+        id=scan.id,
+        site_id=scan.site_id,
+        site_name=site.name,
+        site_root_url=site.root_url,
+        triggered_by=scan.triggered_by,
+        status=scan.status,
+        overall_verdict=scan.overall_verdict,
+        languages_used=list(scan.languages_used or []),
+        pages_scanned=scan.pages_scanned,
+        started_at=scan.started_at,
+        finished_at=scan.finished_at,
+        error_message=scan.error_message,
+        page_results=enriched_results,
+    )
+
+
+@router.post(
+    "/scans/pages/{page_result_id}/approve-baseline",
+    response_model=BaselineApproveResponse,
+)
+def approve_page_as_baseline(
+    page_result_id: int,
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(require_roles(["Admin", "Operator"])),
+) -> BaselineApproveResponse:
+    """Promote the captured artifacts of a ScanPageResult to the new PageBaseline."""
+    page_result = db.execute(
+        select(ScanPageResult).where(ScanPageResult.id == page_result_id)
+    ).scalar_one_or_none()
+    if page_result is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"ScanPageResult {page_result_id} not found.",
+        )
+
+    scan = db.execute(
+        select(ScanExecution).where(ScanExecution.id == page_result.scan_id)
+    ).scalar_one()
+
+    norm_path = Path(page_result.normalized_text_path)
+    if not norm_path.exists():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Normalized text artifact not found on filesystem.",
+        )
+
+    normalized_text = norm_path.read_text(encoding="utf-8")
+    new_hash = compute_sha256(normalized_text)
+    now = utcnow()
+
+    baseline = db.execute(
+        select(PageBaseline).where(
+            PageBaseline.site_id == scan.site_id,
+            PageBaseline.page_url == page_result.page_url,
+            PageBaseline.language == page_result.language,
+        )
+    ).scalar_one_or_none()
+
+    if baseline is None:
+        baseline = PageBaseline(
+            site_id=scan.site_id,
+            page_url=page_result.page_url,
+            language=page_result.language,
+            content_hash=new_hash,
+            normalized_text_path=page_result.normalized_text_path,
+            raw_html_path=page_result.raw_html_path,
+            screenshot_path=page_result.screenshot_path,
+            approved_by=current_user.email,
+            updated_at=now,
+        )
+        db.add(baseline)
+    else:
+        baseline.content_hash = new_hash
+        baseline.normalized_text_path = page_result.normalized_text_path
+        baseline.raw_html_path = page_result.raw_html_path
+        baseline.screenshot_path = page_result.screenshot_path
+        baseline.approved_by = current_user.email
+        baseline.updated_at = now
+
+    # Mark this page result as approved/coherent and recalculate parent scan verdict
+    page_result.heuristic_changed = False
+    page_result.llm_verdict = "COHERENT"
+    page_result.llm_risk_score = 0
+    page_result.llm_reasoning = (
+        f"Contenuto approvato manualmente come nuova baseline da {current_user.email}."
+    )
+    page_result.llm_anomalies = []
+    db.flush()
+
+    sibling_results = (
+        db.execute(
+            select(ScanPageResult).where(ScanPageResult.scan_id == scan.id)
+        )
+        .scalars()
+        .all()
+    )
+    if scan.status == "COMPLETED":
+        scan.overall_verdict = compute_overall_verdict(list(sibling_results))
+
+    db.commit()
+    db.refresh(baseline)
+
+    return BaselineApproveResponse(
+        baseline_id=baseline.id,
+        site_id=baseline.site_id,
+        page_url=baseline.page_url,
+        language=baseline.language,
+        content_hash=baseline.content_hash,
+        approved_by=baseline.approved_by,
+        updated_at=baseline.updated_at,
+        message="Artefatti promossi con successo a nuova baseline approvata.",
+    )
+
+
+@router.get("/artifacts/{page_result_id}/{artifact_type}")
+def get_page_artifact(
+    page_result_id: int,
+    artifact_type: Literal["screenshot", "diff", "raw_html", "normalized_text"],
+    source: Literal["current", "baseline"] = Query(default="current"),
+    db: Session = Depends(get_db),
+    _: AuthenticatedUser = Depends(get_current_user),
+) -> Response:
+    """Serve screenshot, diff.patch, raw.html, or normalized.txt after RBAC/auth verification."""
+    page_result = db.execute(
+        select(ScanPageResult).where(ScanPageResult.id == page_result_id)
+    ).scalar_one_or_none()
+    if page_result is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"ScanPageResult {page_result_id} not found.",
+        )
+
+    target_path_str: str | None = None
+
+    if source == "baseline":
+        if artifact_type == "diff":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Diff artifact is only available for source=current.",
+            )
+        scan = db.execute(
+            select(ScanExecution).where(ScanExecution.id == page_result.scan_id)
+        ).scalar_one()
+        baseline = db.execute(
+            select(PageBaseline).where(
+                PageBaseline.site_id == scan.site_id,
+                PageBaseline.page_url == page_result.page_url,
+                PageBaseline.language == page_result.language,
+            )
+        ).scalar_one_or_none()
+        if baseline is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No baseline stored yet for this page and language.",
+            )
+        baseline_paths = {
+            "screenshot": baseline.screenshot_path,
+            "raw_html": baseline.raw_html_path,
+            "normalized_text": baseline.normalized_text_path,
+        }
+        target_path_str = baseline_paths[artifact_type]
+    else:
+        current_paths = {
+            "screenshot": page_result.screenshot_path,
+            "diff": page_result.diff_patch_path,
+            "raw_html": page_result.raw_html_path,
+            "normalized_text": page_result.normalized_text_path,
+        }
+        target_path_str = current_paths[artifact_type]
+
+    if not target_path_str:
+        if artifact_type == "diff":
+            return PlainTextResponse(
+                content="Nessuna differenza rilevata rispetto alla baseline.\n",
+                media_type="text/plain; charset=utf-8",
+            )
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Artifact '{artifact_type}' is not available.",
+        )
+
+    file_path = Path(target_path_str)
+    if not file_path.exists() or not file_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Artifact file not found on disk: {file_path.as_posix()}",
+        )
+
+    if artifact_type == "screenshot":
+        return FileResponse(path=str(file_path), media_type="image/png")
+
+    content = file_path.read_text(encoding="utf-8", errors="replace")
+    if artifact_type == "raw_html":
+        return Response(content=content, media_type="text/html; charset=utf-8")
+
+    return PlainTextResponse(content=content, media_type="text/plain; charset=utf-8")

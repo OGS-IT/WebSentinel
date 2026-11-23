@@ -1,0 +1,812 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OGS Web Integrity Sentinel</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.3/dist/cdn.min.js"></script>
+  <style>
+    [x-cloak] { display: none !important; }
+    .diff-line-add { background-color: #ecfdf5; color: #065f46; }
+    .diff-line-del { background-color: #fef2f2; color: #991b1b; }
+    .diff-line-hunk { background-color: #eff6ff; color: #1e40af; font-weight: 600; }
+    .diff-line-ctx { color: #334155; }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-800 min-h-screen flex flex-col font-sans antialiased" x-data="sentinelApp()" x-init="init()">
+
+  <!-- ===================================================================== -->
+  <!-- TOP INSTITUTIONAL HEADER                                              -->
+  <!-- ===================================================================== -->
+  <header class="bg-slate-900 text-white border-b border-slate-800 shadow-sm sticky top-0 z-30">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
+      <div class="flex items-center gap-3 cursor-pointer" @click="goDashboard()">
+        <div class="w-9 h-9 rounded-lg bg-sky-600 flex items-center justify-center shadow-inner">
+          <svg class="w-5 h-5 text-white" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75 11.25 15 15 9.75m-3-7.036A11.959 11.959 0 0 1 3.598 6 11.99 11.99 0 0 0 3 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285Z" />
+          </svg>
+        </div>
+        <div>
+          <h1 class="text-base sm:text-lg font-semibold tracking-tight leading-tight">OGS Web Integrity Sentinel</h1>
+          <p class="text-[11px] text-slate-400 hidden sm:block">Istituto Nazionale di Oceanografia e di Geofisica Sperimentale</p>
+        </div>
+      </div>
+
+      <!-- User Status & Auth Actions -->
+      <div class="flex items-center gap-3">
+        <template x-if="user">
+          <div class="flex items-center gap-3">
+            <template x-if="user.is_dev_bypass">
+              <span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                <span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>
+                Dev Bypass
+              </span>
+            </template>
+
+            <div class="hidden md:flex flex-col items-end">
+              <span class="text-xs font-medium text-slate-100" x-text="user.email"></span>
+              <div class="flex items-center gap-1 mt-0.5">
+                <template x-for="role in user.roles" :key="role">
+                  <span class="text-[10px] uppercase tracking-wider px-1.5 py-0.2 rounded bg-sky-900/80 text-sky-300 border border-sky-700/60" x-text="role"></span>
+                </template>
+              </div>
+            </div>
+
+            <button
+              x-show="!user.is_dev_bypass"
+              @click="logout()"
+              class="px-3 py-1.5 rounded-md text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition"
+            >
+              Logout
+            </button>
+          </div>
+        </template>
+
+        <template x-if="!user && !authLoading">
+          <a
+            href="/api/v1/auth/login"
+            class="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-md text-xs font-semibold bg-sky-600 hover:bg-sky-500 text-white transition shadow-sm"
+          >
+            Accedi con Entra ID
+          </a>
+        </template>
+      </div>
+    </div>
+  </header>
+
+  <!-- ===================================================================== -->
+  <!-- TOAST NOTIFICATIONS                                                   -->
+  <!-- ===================================================================== -->
+  <div class="fixed bottom-4 right-4 z-50 space-y-2 max-w-md" x-cloak>
+    <template x-for="toast in toasts" :key="toast.id">
+      <div
+        class="px-4 py-3 rounded-lg shadow-lg border text-sm flex items-start justify-between gap-3 transition"
+        :class="{
+          'bg-emerald-900 text-emerald-50 border-emerald-700': toast.type === 'success',
+          'bg-rose-900 text-rose-50 border-rose-700': toast.type === 'error',
+          'bg-slate-800 text-slate-100 border-slate-700': toast.type === 'info'
+        }"
+      >
+        <span x-text="toast.message"></span>
+        <button @click="dismissToast(toast.id)" class="text-xs opacity-75 hover:opacity-100">✕</button>
+      </div>
+    </template>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- UNAUTHENTICATED SCREEN                                                -->
+  <!-- ===================================================================== -->
+  <main class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8" x-cloak>
+    <template x-if="!user && !authLoading">
+      <div class="max-w-lg mx-auto mt-16 bg-white rounded-xl border border-slate-200 shadow-sm p-8 text-center">
+        <div class="w-12 h-12 rounded-xl bg-sky-50 text-sky-600 flex items-center justify-center mx-auto mb-4 border border-sky-100">
+          <svg class="w-6 h-6" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M16.5 10.5V6.75a4.5 4.5 0 1 0-9 0v3.75m-.75 11.25h10.5a2.25 2.25 0 0 0 2.25-2.25v-6.75a2.25 2.25 0 0 0-2.25-2.25H6.75a2.25 2.25 0 0 0-2.25 2.25v6.75a2.25 2.25 0 0 0 2.25 2.25Z" />
+          </svg>
+        </div>
+        <h2 class="text-xl font-semibold text-slate-900">Accesso Riservato Personale OGS</h2>
+        <p class="mt-2 text-sm text-slate-600">
+          Autenticati con il tuo account istituzionale <strong>@ogs.it</strong> tramite Microsoft Entra ID per accedere alla console di monitoraggio anti-defacement.
+        </p>
+        <a
+          href="/api/v1/auth/login"
+          class="mt-6 inline-flex items-center justify-center w-full px-4 py-2.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold transition shadow-sm"
+        >
+          Accedi con Microsoft Entra ID
+        </a>
+      </div>
+    </template>
+
+    <!-- =================================================================== -->
+    <!-- AUTHENTICATED WORKSPACE                                             -->
+    <!-- =================================================================== -->
+    <template x-if="user">
+      <div>
+        <!-- Breadcrumb Navigation -->
+        <nav class="flex items-center gap-2 text-xs text-slate-500 mb-6">
+          <button @click="goDashboard()" class="hover:text-sky-600 font-medium" :class="view === 'dashboard' ? 'text-slate-900 font-semibold' : ''">
+            Dashboard Siti Monitorati
+          </button>
+          <template x-if="view === 'history' || view === 'scan_detail'">
+            <div class="flex items-center gap-2">
+              <span>/</span>
+              <button @click="openSiteHistory(selectedSite)" class="hover:text-sky-600 font-medium" :class="view === 'history' ? 'text-slate-900 font-semibold' : ''" x-text="selectedSite?.name || 'Storico Scansioni'"></button>
+            </div>
+          </template>
+          <template x-if="view === 'scan_detail'">
+            <div class="flex items-center gap-2">
+              <span>/</span>
+              <span class="text-slate-900 font-semibold" x-text="'Scansione #' + (scanDetail?.id || '')"></span>
+            </div>
+          </template>
+        </nav>
+
+        <!-- =============================================================== -->
+        <!-- VISTA 1: DASHBOARD SITI MONITORATI                              -->
+        <!-- =============================================================== -->
+        <section x-show="view === 'dashboard'" class="space-y-6">
+          <!-- KPI Summary Cards -->
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+              <p class="text-xs font-medium uppercase tracking-wider text-slate-500">Siti Attivi Monitorati</p>
+              <div class="mt-2 flex items-baseline justify-between">
+                <p class="text-2xl font-bold text-slate-900" x-text="activeSitesCount"></p>
+                <span class="text-xs text-slate-500" x-text="'su ' + sites.length + ' registrati'"></span>
+              </div>
+            </div>
+
+            <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+              <p class="text-xs font-medium uppercase tracking-wider text-slate-500">Alert / Warning Aperti</p>
+              <div class="mt-2 flex items-baseline justify-between">
+                <p class="text-2xl font-bold" :class="openAlertsCount > 0 ? 'text-rose-600' : 'text-emerald-600'" x-text="openAlertsCount"></p>
+                <span class="text-xs text-slate-500" x-text="openAlertsCount > 0 ? 'Verifica richiesta' : 'Tutti i portali integri'"></span>
+              </div>
+            </div>
+
+            <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+              <p class="text-xs font-medium uppercase tracking-wider text-slate-500">Ultima Scansione Rilevata</p>
+              <div class="mt-2 flex items-baseline justify-between">
+                <p class="text-sm font-semibold text-slate-900" x-text="latestGlobalScanLabel"></p>
+                <button @click="loadSites()" class="text-xs text-sky-600 hover:text-sky-700 font-medium">Aggiorna</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sites Table Card -->
+          <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="px-6 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div>
+                <h2 class="text-base font-semibold text-slate-900">Portali Web Istituzionali Monitorati</h2>
+                <p class="text-xs text-slate-500">Controllo multi-lingua automatico (it-IT, en-US + 2 lingue casuali) e analisi semantica Qwen LLM</p>
+              </div>
+              <button
+                x-show="canManage"
+                @click="openSiteModal(null)"
+                class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold transition shadow-sm"
+              >
+                <span>+ Aggiungi Sito</span>
+              </button>
+            </div>
+
+            <div class="overflow-x-auto">
+              <table class="min-w-full divide-y divide-slate-200 text-sm">
+                <thead class="bg-slate-50 text-xs font-semibold uppercase tracking-wider text-slate-500">
+                  <tr>
+                    <th class="px-6 py-3 text-left">Stato</th>
+                    <th class="px-6 py-3 text-left">Sito / URL Radice</th>
+                    <th class="px-6 py-3 text-left">Frequenza</th>
+                    <th class="px-6 py-3 text-left">Ultima Scansione</th>
+                    <th class="px-6 py-3 text-right">Azioni Rapide</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-200 bg-white">
+                  <template x-if="sites.length === 0">
+                    <tr>
+                      <td colspan="5" class="px-6 py-10 text-center text-sm text-slate-500">
+                        Nessun sito monitorato configurato. Clicca su <strong>+ Aggiungi Sito</strong> per iniziare.
+                      </td>
+                    </tr>
+                  </template>
+
+                  <template x-for="site in sites" :key="site.id">
+                    <tr class="hover:bg-slate-50/80 transition">
+                      <td class="px-6 py-4 whitespace-nowrap">
+                        <div class="flex flex-col gap-1">
+                          <span
+                            class="inline-flex items-center justify-center w-fit px-2.5 py-0.5 rounded-full text-xs font-semibold border"
+                            :class="verdictBadgeClass(site.last_scan_status === 'RUNNING' ? 'RUNNING' : site.last_overall_verdict)"
+                            x-text="site.last_scan_status === 'RUNNING' ? 'RUNNING' : (site.last_overall_verdict || 'N/D')"
+                          ></span>
+                          <span x-show="!site.is_active" class="text-[11px] text-slate-400 font-medium">Pianificazione sospesa</span>
+                        </div>
+                      </td>
+
+                      <td class="px-6 py-4">
+                        <div class="font-semibold text-slate-900" x-text="site.name"></div>
+                        <a :href="site.root_url" target="_blank" rel="noopener" class="text-xs text-sky-600 hover:underline font-mono" x-text="site.root_url"></a>
+                        <div class="text-[11px] text-slate-400 mt-0.5" x-text="'Max ' + site.max_pages + ' pagine · Profondità ' + site.crawl_depth + ' · Soglia diff ' + site.diff_threshold + '%'"></div>
+                      </td>
+
+                      <td class="px-6 py-4 whitespace-nowrap text-xs text-slate-700">
+                        <span class="font-medium" x-text="site.scan_interval_minutes + ' min'"></span>
+                      </td>
+
+                      <td class="px-6 py-4 whitespace-nowrap text-xs text-slate-600">
+                        <div x-text="formatDateTime(site.last_scan_at)"></div>
+                        <template x-if="site.last_scan_id">
+                          <button
+                            @click="openScanDetail(site.last_scan_id, site)"
+                            class="text-[11px] text-sky-600 hover:underline mt-0.5"
+                            x-text="'Vedi ultima scansione #' + site.last_scan_id"
+                          ></button>
+                        </template>
+                      </td>
+
+                      <td class="px-6 py-4 whitespace-nowrap text-right text-xs font-medium">
+                        <div class="inline-flex items-center justify-end gap-2">
+                          <button
+                            x-show="canManage"
+                            @click="triggerScan(site)"
+                            :disabled="triggeringSiteId === site.id"
+                            class="px-2.5 py-1.5 rounded-md bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200 font-semibold transition disabled:opacity-50"
+                          >
+                            <span x-text="triggeringSiteId === site.id ? 'Avvio...' : 'Scansiona Ora'"></span>
+                          </button>
+
+                          <button
+                            @click="openSiteHistory(site)"
+                            class="px-2.5 py-1.5 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 transition"
+                          >
+                            Storico
+                          </button>
+
+                          <button
+                            x-show="canManage"
+                            @click="openSiteModal(site)"
+                            class="px-2.5 py-1.5 rounded-md bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 transition"
+                          >
+                            Modifica
+                          </button>
+
+                          <button
+                            x-show="isAdmin"
+                            @click="deleteSite(site)"
+                            class="px-2.5 py-1.5 rounded-md bg-white hover:bg-rose-50 text-rose-600 border border-slate-200 hover:border-rose-200 transition"
+                          >
+                            Elimina
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  </template>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- =============================================================== -->
+        <!-- VISTA 2: STORICO SCANSIONI DEL SITO                             -->
+        <!-- =============================================================== -->
+        <section x-show="view === 'history'" class="space-y-6">
+          <div class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+            <div>
+              <h2 class="text-lg font-semibold text-slate-900" x-text="'Storico Scansioni — ' + (selectedSite?.name || '')"></h2>
+              <p class="text-xs text-slate-500 font-mono mt-0.5" x-text="selectedSite?.root_url"></p>
+            </div>
+            <div class="flex items-center gap-2">
+              <button
+                @click="goDashboard()"
+                class="px-3.5 py-2 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                ← Torna ai Siti
+              </button>
+              <button
+                x-show="canManage && selectedSite"
+                @click="triggerScan(selectedSite)"
+                class="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold shadow-sm"
+              >
+                Scansiona Ora
+              </button>
+            </div>
+          </div>
+
+          <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="overflow-x-auto">
+              <table class="min-w-full divide-y divide-slate-200 text-sm">
+                <thead class="bg-slate-50 text-xs font-semibold uppercase tracking-wider text-slate-500">
+                  <tr>
+                    <th class="px-6 py-3 text-left">ID</th>
+                    <th class="px-6 py-3 text-left">Esito</th>
+                    <th class="px-6 py-3 text-left">Trigger</th>
+                    <th class="px-6 py-3 text-left">Lingue Estratte</th>
+                    <th class="px-6 py-3 text-left">Pagine</th>
+                    <th class="px-6 py-3 text-left">Avvio</th>
+                    <th class="px-6 py-3 text-left">Durata</th>
+                    <th class="px-6 py-3 text-right">Dettaglio</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-200 bg-white">
+                  <template x-if="scanHistory.items.length === 0">
+                    <tr>
+                      <td colspan="8" class="px-6 py-10 text-center text-sm text-slate-500">
+                        Nessuna scansione registrata per questo sito.
+                      </td>
+                    </tr>
+                  </template>
+
+                  <template x-for="item in scanHistory.items" :key="item.id">
+                    <tr class="hover:bg-slate-50 cursor-pointer transition" @click="openScanDetail(item.id, selectedSite)">
+                      <td class="px-6 py-4 whitespace-nowrap font-mono text-xs font-semibold text-slate-700" x-text="'#' + item.id"></td>
+                      <td class="px-6 py-4 whitespace-nowrap">
+                        <span
+                          class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold border"
+                          :class="verdictBadgeClass(item.status === 'RUNNING' ? 'RUNNING' : (item.status === 'FAILED' ? 'ALERT' : item.overall_verdict))"
+                          x-text="item.status === 'RUNNING' ? 'RUNNING' : (item.status === 'FAILED' ? 'FAILED' : item.overall_verdict)"
+                        ></span>
+                      </td>
+                      <td class="px-6 py-4 whitespace-nowrap text-xs text-slate-600 uppercase font-medium" x-text="item.triggered_by"></td>
+                      <td class="px-6 py-4">
+                        <div class="flex flex-wrap gap-1">
+                          <template x-for="lang in (item.languages_used || [])" :key="lang">
+                            <span class="px-2 py-0.5 rounded text-[11px] font-mono bg-slate-100 text-slate-700 border border-slate-200" x-text="lang"></span>
+                          </template>
+                        </div>
+                      </td>
+                      <td class="px-6 py-4 whitespace-nowrap text-xs font-semibold text-slate-700" x-text="item.pages_scanned"></td>
+                      <td class="px-6 py-4 whitespace-nowrap text-xs text-slate-600" x-text="formatDateTime(item.started_at)"></td>
+                      <td class="px-6 py-4 whitespace-nowrap text-xs text-slate-600" x-text="formatDuration(item.started_at, item.finished_at)"></td>
+                      <td class="px-6 py-4 whitespace-nowrap text-right text-xs">
+                        <button class="text-sky-600 hover:text-sky-800 font-semibold">Ispeziona →</button>
+                      </td>
+                    </tr>
+                  </template>
+                </tbody>
+              </table>
+            </div>
+
+            <!-- Pagination Controls -->
+            <div class="px-6 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-xs text-slate-600" x-show="scanHistory.total > 0">
+              <span x-text="'Pagina ' + scanHistory.page + ' · Totale scansioni: ' + scanHistory.total"></span>
+              <div class="flex items-center gap-2">
+                <button
+                  @click="changeHistoryPage(scanHistory.page - 1)"
+                  :disabled="scanHistory.page <= 1"
+                  class="px-3 py-1 rounded border border-slate-300 bg-white disabled:opacity-40"
+                >
+                  Precedente
+                </button>
+                <button
+                  @click="changeHistoryPage(scanHistory.page + 1)"
+                  :disabled="scanHistory.page * scanHistory.page_size >= scanHistory.total"
+                  class="px-3 py-1 rounded border border-slate-300 bg-white disabled:opacity-40"
+                >
+                  Successiva
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- =============================================================== -->
+        <!-- VISTA 3: DETTAGLIO SINGOLA SCANSIONE & PANNELLO ISPETTIVO       -->
+        <!-- =============================================================== -->
+        <section x-show="view === 'scan_detail' && scanDetail" class="space-y-6">
+          <!-- Scan Metrics Header -->
+          <div class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm">
+            <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+              <div>
+                <div class="flex items-center gap-3">
+                  <h2 class="text-lg font-semibold text-slate-900" x-text="'Dettaglio Scansione #' + scanDetail?.id + ' — ' + (scanDetail?.site_name || '')"></h2>
+                  <span
+                    class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold border"
+                    :class="verdictBadgeClass(scanDetail?.status === 'RUNNING' ? 'RUNNING' : scanDetail?.overall_verdict)"
+                    x-text="scanDetail?.status === 'RUNNING' ? 'RUNNING (In corso...)' : scanDetail?.overall_verdict"
+                  ></span>
+                </div>
+                <p class="text-xs text-slate-500 mt-1">
+                  Trigger: <strong x-text="scanDetail?.triggered_by"></strong> ·
+                  Avvio: <span x-text="formatDateTime(scanDetail?.started_at)"></span> ·
+                  Durata: <span x-text="formatDuration(scanDetail?.started_at, scanDetail?.finished_at)"></span> ·
+                  Pagine acquisite: <strong x-text="scanDetail?.pages_scanned"></strong>
+                </p>
+                <div class="flex flex-wrap items-center gap-1.5 mt-2">
+                  <span class="text-xs text-slate-500">Lingue analizzate:</span>
+                  <template x-for="lang in (scanDetail?.languages_used || [])" :key="lang">
+                    <span class="px-2 py-0.5 rounded text-[11px] font-mono bg-slate-100 text-slate-700 border border-slate-200" x-text="lang"></span>
+                  </template>
+                </div>
+              </div>
+
+              <div class="flex items-center gap-2">
+                <button
+                  @click="refreshScanDetail()"
+                  class="px-3.5 py-2 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  Aggiorna Dati
+                </button>
+                <button
+                  @click="openSiteHistory(selectedSite)"
+                  class="px-3.5 py-2 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  ← Storico Sito
+                </button>
+              </div>
+            </div>
+
+            <template x-if="scanDetail?.error_message">
+              <div class="mt-4 p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-800 font-mono" x-text="scanDetail.error_message"></div>
+            </template>
+          </div>
+
+          <!-- Pages / Languages Results Table -->
+          <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="px-6 py-4 border-b border-slate-200">
+              <h3 class="text-sm font-semibold text-slate-900">Pagine e Varianti Linguistiche Analizzate</h3>
+              <p class="text-xs text-slate-500">Seleziona una riga per aprire l'ispezione visuale, il diff euristico e l'analisi semantica Qwen LLM</p>
+            </div>
+
+            <div class="overflow-x-auto">
+              <table class="min-w-full divide-y divide-slate-200 text-sm">
+                <thead class="bg-slate-50 text-xs font-semibold uppercase tracking-wider text-slate-500">
+                  <tr>
+                    <th class="px-5 py-3 text-left">URL Pagina</th>
+                    <th class="px-5 py-3 text-left">Lingua</th>
+                    <th class="px-5 py-3 text-left">HTTP</th>
+                    <th class="px-5 py-3 text-left">Diff % / pHash</th>
+                    <th class="px-5 py-3 text-left">Verdetto LLM</th>
+                    <th class="px-5 py-3 text-left">Risk Score</th>
+                    <th class="px-5 py-3 text-right">Ispeziona</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-200 bg-white">
+                  <template x-if="!scanDetail?.page_results || scanDetail.page_results.length === 0">
+                    <tr>
+                      <td colspan="7" class="px-6 py-8 text-center text-xs text-slate-500">
+                        <span x-text="scanDetail?.status === 'RUNNING' ? 'Crawling e analisi delle pagine in corso...' : 'Nessun risultato pagina registrato.'"></span>
+                      </td>
+                    </tr>
+                  </template>
+
+                  <template x-for="row in (scanDetail?.page_results || [])" :key="row.id">
+                    <tr
+                      @click="inspectPageResult(row)"
+                      class="cursor-pointer transition"
+                      :class="selectedPageResult?.id === row.id ? 'bg-sky-50/80' : 'hover:bg-slate-50'"
+                    >
+                      <td class="px-5 py-3.5 font-mono text-xs text-slate-800 max-w-md truncate" :title="row.page_url" x-text="row.page_url"></td>
+                      <td class="px-5 py-3.5 whitespace-nowrap">
+                        <span class="px-2 py-0.5 rounded text-xs font-mono bg-slate-100 text-slate-800 border border-slate-200" x-text="row.language"></span>
+                      </td>
+                      <td class="px-5 py-3.5 whitespace-nowrap font-mono text-xs text-slate-600" x-text="row.http_status || '-'"></td>
+                      <td class="px-5 py-3.5 whitespace-nowrap text-xs">
+                        <template x-if="row.is_baseline_created">
+                          <span class="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-medium">Baseline Iniziale</span>
+                        </template>
+                        <template x-if="!row.is_baseline_created">
+                          <div>
+                            <span class="font-semibold" :class="row.heuristic_changed ? 'text-amber-700' : 'text-slate-700'" x-text="row.diff_ratio.toFixed(2) + '%'"></span>
+                            <span class="text-slate-400 ml-1" x-text="row.visual_diff_distance !== null ? '(pHash: ' + row.visual_diff_distance + ')' : ''"></span>
+                          </div>
+                        </template>
+                      </td>
+                      <td class="px-5 py-3.5 whitespace-nowrap">
+                        <template x-if="row.llm_verdict">
+                          <span
+                            class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold border"
+                            :class="verdictBadgeClass(row.llm_verdict)"
+                            x-text="row.llm_verdict"
+                          ></span>
+                        </template>
+                        <template x-if="!row.llm_verdict">
+                          <span class="text-xs text-slate-400">Non invocato (invariato)</span>
+                        </template>
+                      </td>
+                      <td class="px-5 py-3.5 whitespace-nowrap text-xs font-semibold">
+                        <span x-text="row.llm_risk_score !== null ? row.llm_risk_score + ' / 100' : '-'"></span>
+                      </td>
+                      <td class="px-5 py-3.5 whitespace-nowrap text-right text-xs">
+                        <button class="text-sky-600 font-semibold hover:underline">Apri Pannello</button>
+                      </td>
+                    </tr>
+                  </template>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- ============================================================= -->
+          <!-- PANNELLO ISPETTIVO PAGINA / LINGUA                            -->
+          <!-- ============================================================= -->
+          <template x-if="selectedPageResult">
+            <div class="bg-white rounded-xl border-2 border-sky-200 shadow-md p-6 space-y-6">
+              <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 border-b border-slate-200 pb-4">
+                <div>
+                  <div class="flex items-center gap-2">
+                    <span class="px-2.5 py-0.5 rounded text-xs font-mono font-semibold bg-slate-900 text-white" x-text="selectedPageResult.language"></span>
+                    <h3 class="text-base font-semibold text-slate-900 break-all" x-text="selectedPageResult.page_url"></h3>
+                  </div>
+                  <p class="text-xs text-slate-500 mt-1">
+                    Diff testuale: <strong x-text="selectedPageResult.diff_ratio.toFixed(2) + '%'"></strong> ·
+                    Distanza visiva pHash: <strong x-text="selectedPageResult.visual_diff_distance ?? 'N/D'"></strong> ·
+                    Baseline approvata da: <strong x-text="selectedPageResult.baseline_approved_by || 'N/D'"></strong>
+                  </p>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-2">
+                  <button
+                    x-show="canManage"
+                    @click="approveBaseline(selectedPageResult)"
+                    :disabled="approvingBaseline"
+                    class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm transition disabled:opacity-50"
+                  >
+                    <span x-text="approvingBaseline ? 'Salvataggio...' : '✓ Approva come Nuova Baseline'"></span>
+                  </button>
+                  <button
+                    @click="selectedPageResult = null"
+                    class="px-3 py-2 rounded-lg border border-slate-200 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                  >
+                    Chiudi Pannello
+                  </button>
+                </div>
+              </div>
+
+              <!-- Box Analisi Semantica Qwen LLM -->
+              <div class="rounded-xl border border-slate-200 bg-slate-50 p-5">
+                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-3">
+                  <div class="flex items-center gap-2.5">
+                    <h4 class="text-sm font-bold text-slate-900">Analisi Semantica Qwen LLM</h4>
+                    <span
+                      class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold border"
+                      :class="verdictBadgeClass(selectedPageResult.llm_verdict || 'CLEAN')"
+                      x-text="selectedPageResult.llm_verdict || 'NESSUNA VARIAZIONE RILEVATA'"
+                    ></span>
+                  </div>
+
+                  <template x-if="selectedPageResult.llm_risk_score !== null">
+                    <div class="flex items-center gap-3 min-w-[220px]">
+                      <span class="text-xs font-semibold text-slate-600">Risk Score:</span>
+                      <div class="flex-1 h-2.5 bg-slate-200 rounded-full overflow-hidden">
+                        <div
+                          class="h-full rounded-full transition-all"
+                          :class="selectedPageResult.llm_risk_score >= 70 ? 'bg-rose-600' : (selectedPageResult.llm_risk_score >= 35 ? 'bg-amber-500' : 'bg-emerald-500')"
+                          :style="'width: ' + selectedPageResult.llm_risk_score + '%'"
+                        ></div>
+                      </div>
+                      <span class="text-xs font-bold font-mono text-slate-800" x-text="selectedPageResult.llm_risk_score + '/100'"></span>
+                    </div>
+                  </template>
+                </div>
+
+                <p class="text-sm text-slate-700 leading-relaxed" x-text="selectedPageResult.llm_reasoning || 'Il contenuto della pagina corrisponde alla baseline approvata entro la soglia di tolleranza configurata.'"></p>
+
+                <template x-if="selectedPageResult.llm_anomalies && selectedPageResult.llm_anomalies.length > 0">
+                  <div class="mt-3 pt-3 border-t border-slate-200">
+                    <p class="text-xs font-semibold uppercase tracking-wider text-rose-700 mb-1.5">Anomalie Segnalate:</p>
+                    <ul class="list-disc list-inside space-y-1 text-xs text-slate-800">
+                      <template x-for="(anom, idx) in selectedPageResult.llm_anomalies" :key="idx">
+                        <li x-text="anom"></li>
+                      </template>
+                    </ul>
+                  </div>
+                </template>
+              </div>
+
+              <!-- Confronto Visivo Side-by-Side -->
+              <div>
+                <h4 class="text-sm font-semibold text-slate-900 mb-3">Confronto Visivo (Screenshot Attuale vs Baseline)</h4>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div class="border border-slate-200 rounded-lg overflow-hidden bg-slate-100">
+                    <div class="px-3 py-2 bg-slate-800 text-white text-xs font-semibold flex items-center justify-between">
+                      <span>Screenshot Attuale (Scansione)</span>
+                      <a :href="'/api/v1/artifacts/' + selectedPageResult.id + '/screenshot?source=current'" target="_blank" class="text-sky-300 hover:underline">Apri Full-Size ↗</a>
+                    </div>
+                    <div class="max-h-96 overflow-y-auto p-2 flex justify-center">
+                      <img
+                        :src="'/api/v1/artifacts/' + selectedPageResult.id + '/screenshot?source=current&v=' + artifactCacheBuster"
+                        alt="Screenshot attuale"
+                        class="max-w-full h-auto rounded border border-slate-300 shadow-sm"
+                      />
+                    </div>
+                  </div>
+
+                  <div class="border border-slate-200 rounded-lg overflow-hidden bg-slate-100">
+                    <div class="px-3 py-2 bg-slate-700 text-white text-xs font-semibold flex items-center justify-between">
+                      <span>Screenshot Baseline Approvata</span>
+                      <a
+                        x-show="selectedPageResult.has_baseline"
+                        :href="'/api/v1/artifacts/' + selectedPageResult.id + '/screenshot?source=baseline'"
+                        target="_blank"
+                        class="text-sky-300 hover:underline"
+                      >
+                        Apri Full-Size ↗
+                      </a>
+                    </div>
+                    <div class="max-h-96 overflow-y-auto p-2 flex justify-center items-center min-h-[200px]">
+                      <template x-if="selectedPageResult.has_baseline">
+                        <img
+                          :src="'/api/v1/artifacts/' + selectedPageResult.id + '/screenshot?source=baseline&v=' + artifactCacheBuster"
+                          alt="Screenshot baseline"
+                          class="max-w-full h-auto rounded border border-slate-300 shadow-sm"
+                        />
+                      </template>
+                      <template x-if="!selectedPageResult.has_baseline">
+                        <p class="text-xs text-slate-500">Baseline non ancora presente.</p>
+                      </template>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Diff Euristico & Artefatti Testuali -->
+              <div>
+                <div class="flex items-center justify-between mb-2">
+                  <h4 class="text-sm font-semibold text-slate-900">Diff Euristico (diff.patch)</h4>
+                  <div class="flex items-center gap-2 text-xs">
+                    <button
+                      @click="loadArtifactText(selectedPageResult.id, 'diff')"
+                      class="px-2.5 py-1 rounded border"
+                      :class="activeTextTab === 'diff' ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-700 border-slate-200'"
+                    >
+                      diff.patch
+                    </button>
+                    <button
+                      @click="loadArtifactText(selectedPageResult.id, 'normalized_text')"
+                      class="px-2.5 py-1 rounded border"
+                      :class="activeTextTab === 'normalized_text' ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-700 border-slate-200'"
+                    >
+                      normalized.txt
+                    </button>
+                    <button
+                      @click="loadArtifactText(selectedPageResult.id, 'raw_html')"
+                      class="px-2.5 py-1 rounded border"
+                      :class="activeTextTab === 'raw_html' ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-700 border-slate-200'"
+                    >
+                      raw.html
+                    </button>
+                  </div>
+                </div>
+
+                <div class="border border-slate-300 rounded-lg bg-white max-h-96 overflow-auto font-mono text-xs p-3">
+                  <template x-if="loadingArtifactText">
+                    <p class="text-slate-500">Caricamento artefatto...</p>
+                  </template>
+                  <template x-if="!loadingArtifactText">
+                    <div>
+                      <template x-for="(line, idx) in artifactLines" :key="idx">
+                        <div
+                          class="px-2 py-0.5 whitespace-pre-wrap break-all"
+                          :class="activeTextTab === 'diff' ? diffLineClass(line) : 'text-slate-800'"
+                          x-text="line || ' '"
+                        ></div>
+                      </template>
+                    </div>
+                  </template>
+                </div>
+              </div>
+            </div>
+          </template>
+        </section>
+      </div>
+    </template>
+  </main>
+
+  <!-- ===================================================================== -->
+  <!-- MODALE AGGIUNGI / MODIFICA SITO                                       -->
+  <!-- ===================================================================== -->
+  <div
+    x-show="siteModalOpen"
+    x-cloak
+    class="fixed inset-0 z-40 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+  >
+    <div class="bg-white rounded-xl border border-slate-200 shadow-xl max-w-lg w-full overflow-hidden" @click.away="siteModalOpen = false">
+      <div class="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+        <h3 class="text-base font-semibold text-slate-900" x-text="editingSiteId ? 'Modifica Sito Monitorato' : 'Aggiungi Nuovo Sito Istituzionale'"></h3>
+        <button @click="siteModalOpen = false" class="text-slate-400 hover:text-slate-600">✕</button>
+      </div>
+
+      <form @submit.prevent="saveSite()" class="p-6 space-y-4 text-sm">
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">Nome Identificativo Portale</label>
+          <input
+            type="text"
+            required
+            x-model="siteForm.name"
+            placeholder="es. Portale Istituzionale OGS"
+            class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
+          />
+        </div>
+
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">URL Radice (https://...)</label>
+          <input
+            type="url"
+            required
+            x-model="siteForm.root_url"
+            placeholder="https://www.ogs.it"
+            class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-sky-500 focus:outline-none"
+          />
+        </div>
+
+        <div class="grid grid-cols-2 gap-4">
+          <div>
+            <label class="block text-xs font-semibold text-slate-700 mb-1">Frequenza Scansione (min)</label>
+            <input
+              type="number"
+              min="5"
+              max="10080"
+              required
+              x-model.number="siteForm.scan_interval_minutes"
+              class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label class="block text-xs font-semibold text-slate-700 mb-1">Soglia Diff Euristico (%)</label>
+            <input
+              type="number"
+              step="0.1"
+              min="0"
+              max="100"
+              required
+              x-model.number="siteForm.diff_threshold"
+              class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
+            />
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-4">
+          <div>
+            <label class="block text-xs font-semibold text-slate-700 mb-1">Max Pagine per Scansione</label>
+            <input
+              type="number"
+              min="1"
+              max="200"
+              required
+              x-model.number="siteForm.max_pages"
+              class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label class="block text-xs font-semibold text-slate-700 mb-1">Profondità Crawling</label>
+            <input
+              type="number"
+              min="0"
+              max="5"
+              required
+              x-model.number="siteForm.crawl_depth"
+              class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
+            />
+          </div>
+        </div>
+
+        <div class="flex items-center gap-2 pt-1">
+          <input type="checkbox" id="site_active_chk" x-model="siteForm.is_active" class="rounded border-slate-300 text-sky-600 focus:ring-sky-500" />
+          <label for="site_active_chk" class="text-xs font-medium text-slate-700">Monitoraggio periodico attivo</label>
+        </div>
+
+        <div class="pt-4 border-t border-slate-200 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            @click="siteModalOpen = false"
+            class="px-4 py-2 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            Annulla
+          </button>
+          <button
+            type="submit"
+            :disabled="savingSite"
+            class="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold shadow-sm disabled:opacity-50"
+          >
+            <span x-text="savingSite ? 'Salvataggio...' : 'Salva Configurazione'"></span>
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

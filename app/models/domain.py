@@ -1,0 +1,194 @@
+"""SQLAlchemy 2.0 domain models compatible with MySQL 8+ and MariaDB 13+ (utf8mb4/InnoDB)."""
+
+from datetime import UTC, datetime
+from typing import Any
+
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.core.database import Base
+
+
+def utcnow() -> datetime:
+    """Return naive UTC datetime for consistent MySQL/MariaDB DATETIME storage."""
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+MYSQL_TABLE_ARGS: dict[str, str] = {
+    "mysql_engine": "InnoDB",
+    "mysql_charset": "utf8mb4",
+    "mysql_collate": "utf8mb4_unicode_ci",
+}
+
+
+class MonitoredSite(Base):
+    """Institutional website configured for continuous anti-defacement monitoring."""
+
+    __tablename__ = "monitored_sites"
+    __table_args__ = MYSQL_TABLE_ARGS
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(150), nullable=False)
+    root_url: Mapped[str] = mapped_column(
+        String(500), unique=True, index=True, nullable=False
+    )
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    scan_interval_minutes: Mapped[int] = mapped_column(
+        Integer, default=60, nullable=False
+    )
+    max_pages: Mapped[int] = mapped_column(Integer, default=15, nullable=False)
+    crawl_depth: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
+    diff_threshold: Mapped[float] = mapped_column(Float, default=2.0, nullable=False)
+    last_scan_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utcnow, nullable=False
+    )
+
+    baselines: Mapped[list["PageBaseline"]] = relationship(
+        "PageBaseline",
+        back_populates="site",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    scans: Mapped[list["ScanExecution"]] = relationship(
+        "ScanExecution",
+        back_populates="site",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
+
+class PageBaseline(Base):
+    """Approved reference snapshot for a specific (site_id, page_url, language) tuple."""
+
+    __tablename__ = "page_baselines"
+    __table_args__ = (
+        Index(
+            "ix_page_baselines_site_url_lang",
+            "site_id",
+            "page_url",
+            "language",
+            mysql_length={"page_url": 255},
+        ),
+        MYSQL_TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    site_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("monitored_sites.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    page_url: Mapped[str] = mapped_column(String(768), nullable=False)
+    language: Mapped[str] = mapped_column(String(16), nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    normalized_text_path: Mapped[str] = mapped_column(String(512), nullable=False)
+    raw_html_path: Mapped[str] = mapped_column(String(512), nullable=False)
+    screenshot_path: Mapped[str] = mapped_column(String(512), nullable=False)
+    approved_by: Mapped[str] = mapped_column(
+        String(150), nullable=False, default="system-auto"
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+    site: Mapped["MonitoredSite"] = relationship(
+        "MonitoredSite", back_populates="baselines"
+    )
+
+
+class ScanExecution(Base):
+    """Execution record for a scheduled, manual, or API-triggered website scan."""
+
+    __tablename__ = "scan_executions"
+    __table_args__ = MYSQL_TABLE_ARGS
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    site_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("monitored_sites.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    triggered_by: Mapped[str] = mapped_column(
+        String(50), nullable=False, default="manual"
+    )  # scheduler | manual | api
+    status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="RUNNING"
+    )  # RUNNING | COMPLETED | FAILED
+    overall_verdict: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="CLEAN"
+    )  # CLEAN | WARNING | ALERT
+    languages_used: Mapped[list[str]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
+    pages_scanned: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utcnow, nullable=False
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    site: Mapped["MonitoredSite"] = relationship(
+        "MonitoredSite", back_populates="scans"
+    )
+    page_results: Mapped[list["ScanPageResult"]] = relationship(
+        "ScanPageResult",
+        back_populates="scan",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
+
+class ScanPageResult(Base):
+    """Per-page, per-language detection result within a ScanExecution."""
+
+    __tablename__ = "scan_page_results"
+    __table_args__ = MYSQL_TABLE_ARGS
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    scan_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("scan_executions.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    page_url: Mapped[str] = mapped_column(String(768), nullable=False)
+    language: Mapped[str] = mapped_column(String(16), nullable=False)
+    http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    is_baseline_created: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False
+    )
+    heuristic_changed: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False
+    )
+    diff_ratio: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    visual_diff_distance: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    llm_invoked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    llm_verdict: Mapped[str | None] = mapped_column(
+        String(32), nullable=True
+    )  # COHERENT | SUSPICIOUS | DEFACED
+    llm_risk_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    llm_reasoning: Mapped[str | None] = mapped_column(Text, nullable=True)
+    llm_anomalies: Mapped[list[Any] | None] = mapped_column(JSON, nullable=True)
+    raw_html_path: Mapped[str] = mapped_column(String(512), nullable=False)
+    normalized_text_path: Mapped[str] = mapped_column(String(512), nullable=False)
+    screenshot_path: Mapped[str] = mapped_column(String(512), nullable=False)
+    diff_patch_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utcnow, nullable=False
+    )
+
+    scan: Mapped["ScanExecution"] = relationship(
+        "ScanExecution", back_populates="page_results"
+    )
