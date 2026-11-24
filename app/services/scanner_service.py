@@ -100,6 +100,7 @@ async def execute_scan_background(scan_id: int) -> None:
                     diff_ratio=evaluation.diff_ratio,
                     visual_diff_distance=evaluation.visual_diff_distance,
                     new_external_domains=evaluation.new_external_domains,
+                    site_context_description=site.context_description or "",
                     diff_patch_text=evaluation.diff_patch_text,
                     is_initial_cloaking_check=evaluation.is_baseline_created,
                 )

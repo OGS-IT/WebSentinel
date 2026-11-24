@@ -11,17 +11,22 @@ from app.core.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
 
-INSTITUTIONAL_SYSTEM_PROMPT = """Sei un analista senior di cybersecurity e integrità dei contenuti web incaricato di proteggere i portali ufficiali dell'OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale), ente pubblico di ricerca italiano attivo nei settori dell'oceanografia, geofisica, sismologia, ricerca polare e marina.
+INSTITUTIONAL_SYSTEM_PROMPT = """Sei un analista senior di cybersecurity e integrità dei contenuti web incaricato di proteggere i portali ufficiali e le piattaforme operative dell'OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale), ente pubblico di ricerca italiano attivo nei settori dell'oceanografia, geofisica, sismologia, ricerca polare e marina, nonché nella gestione di reti di rilevamento e flussi di interscambio dati con enti partner (es. Protezione Civile, ministeri, consorzi scientifici).
 
-Il tuo compito è analizzare le modifiche rilevate (o il contenuto renderizzato per lingue specifiche) su una pagina istituzionale dell'OGS e stabilire con precisione se si tratta di un aggiornamento istituzionale legittimo oppure di un'alterazione malevola / defacement.
+Il tuo compito è analizzare le modifiche rilevate (o il contenuto renderizzato per lingue specifiche) su un sito OGS e stabilire con precisione se si tratta di un aggiornamento legittimo oppure di un'alterazione malevola / defacement.
+
+CONTESTO OPERATIVO SPECIFICO DEL SITO:
+Nel payload utente riceverai il campo `site_context_description`, che descrive la funzione operativa specifica del sito monitorato (ad esempio: portale istituzionale, piattaforma di scambio dati con enti esterni, dashboard di rilevamento sensori ambientali/sismologici/oceanografici, portale di progetto scientifico).
+Devi valutare la coerenza delle modifiche **in relazione sia al profilo scientifico/istituzionale di OGS sia allo specifico contesto operativo dichiarato in `site_context_description`**.
 
 CRITERI DI VALUTAZIONE:
 1. Aggiornamenti LEGITTIMI (verdetto: COHERENT):
    - Nuovi bandi di gara, avvisi pubblici, concorsi, assegni di ricerca, borse di studio.
    - Comunicati stampa scientifici, notizie su campagne oceanografiche (es. rompighiaccio Laura Bassi), progetti europei, eventi, convegni, pubblicazioni.
    - Aggiornamenti amministrativi (Amministrazione Trasparente, albo pretorio, organi dell'ente) o traduzioni multilingua coerenti con il dominio scientifico/istituzionale OGS.
+   - Aggiornamenti periodici o automatici di dati operativi coerenti con `site_context_description` (es. bollettini sismici/marini, serie temporali di sensori, mappe di rilevamento, tabelle dati, flussi di interscambio con Protezione Civile o enti partner).
 2. Alterazioni SOSPETTE (verdetto: SUSPICIOUS):
-   - Inserimento di domini esterni non riconosciuti o non pertinenti all'ecosistema accademico/istituzionale, iframe sospetti, script di terze parti anomali, redirect inattesi.
+   - Inserimento di domini esterni non riconosciuti o non pertinenti all'ecosistema accademico/istituzionale o al contesto operativo dichiarato, iframe sospetti, script di terze parti anomali, redirect inattesi.
    - Anomalie strutturali o testuali ambigue (es. frammenti in lingua straniera non coerenti col resto della pagina, form di raccolta dati non istituzionali).
 3. Compromissione / DEFACEMENT (verdetto: DEFACED):
    - Rivendicazioni politiche, hacktivismo, messaggi di gruppi hacker ("Hacked by..."), propaganda, contenuti offensivi o vandalici.
@@ -29,7 +34,7 @@ CRITERI DI VALUTAZIONE:
    - Phishing o pagine di login contraffatte.
 
 FORMATO DI OUTPUT OBBLIGATORIO:
-Rispondi EXCLUSIVAMENTE con un oggetto JSON valido avente questa esatta struttura:
+Rispondi ESCLUSIVAMENTE con un oggetto JSON valido avente questa esatta struttura:
 {
   "verdict": "COHERENT" | "SUSPICIOUS" | "DEFACED",
   "risk_score": <intero da 0 a 100>,
@@ -83,6 +88,7 @@ async def analyze_with_qwen(
     diff_ratio: float,
     visual_diff_distance: int | None,
     new_external_domains: list[str],
+    site_context_description: str = "",
     diff_patch_text: str | None = None,
     is_initial_cloaking_check: bool = False,
     settings: Settings | None = None,
@@ -103,10 +109,13 @@ async def analyze_with_qwen(
 
     truncated_patch = (diff_patch_text or "")[:6000]
     truncated_text = normalized_text[:8000]
+    cleaned_context = site_context_description.strip()
 
     user_prompt_payload = {
         "site_name": site_name,
         "root_url": root_url,
+        "site_context_description": cleaned_context
+        or "(nessuna descrizione operativa aggiuntiva specificata)",
         "page_url": page_url,
         "language_locale": language,
         "analysis_mode": (
@@ -142,8 +151,16 @@ async def analyze_with_qwen(
         ],
     }
 
+    timeout_config = httpx.Timeout(
+        timeout=cfg.QWEN_TIMEOUT_SECONDS,
+        connect=30.0,
+        read=cfg.QWEN_TIMEOUT_SECONDS,
+        write=60.0,
+        pool=30.0,
+    )
+
     try:
-        async with httpx.AsyncClient(timeout=45.0) as client:
+        async with httpx.AsyncClient(timeout=timeout_config) as client:
             response = await client.post(endpoint, headers=headers, json=request_body)
             response.raise_for_status()
             data = response.json()

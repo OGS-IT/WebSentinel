@@ -33,7 +33,9 @@ def _enrich_site_response(db: Session, site: MonitoredSite) -> SiteResponse:
         id=site.id,
         name=site.name,
         root_url=site.root_url,
-        is_active=site.is_active,
+        context_description=str(site.context_description or ""),
+        evaluate_random_languages_with_llm=bool(site.evaluate_random_languages_with_llm),
+        is_active=bool(site.is_active),
         scan_interval_minutes=site.scan_interval_minutes,
         max_pages=site.max_pages,
         crawl_depth=site.crawl_depth,
@@ -57,6 +59,24 @@ def list_sites(
     return [_enrich_site_response(db, site) for site in sites]
 
 
+@router.get("/{site_id}", response_model=SiteResponse)
+def get_site(
+    site_id: int,
+    db: Session = Depends(get_db),
+    _: AuthenticatedUser = Depends(get_current_user),
+) -> SiteResponse:
+    """Retrieve a single monitored institutional site and its latest scan summary."""
+    site = db.execute(
+        select(MonitoredSite).where(MonitoredSite.id == site_id)
+    ).scalar_one_or_none()
+    if site is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"MonitoredSite {site_id} not found.",
+        )
+    return _enrich_site_response(db, site)
+
+
 @router.post("", response_model=SiteResponse, status_code=status.HTTP_201_CREATED)
 def create_site(
     payload: SiteCreate,
@@ -65,9 +85,11 @@ def create_site(
 ) -> SiteResponse:
     """Register a new monitored website and schedule periodic integrity checks."""
     site = MonitoredSite(
-        name=payload.name.strip(),
+        name=str(payload.name or "").strip(),
         root_url=payload.root_url,
-        is_active=payload.is_active,
+        context_description=str(payload.context_description or "").strip(),
+        evaluate_random_languages_with_llm=bool(payload.evaluate_random_languages_with_llm),
+        is_active=bool(payload.is_active),
         scan_interval_minutes=payload.scan_interval_minutes,
         max_pages=payload.max_pages,
         crawl_depth=payload.crawl_depth,
@@ -107,8 +129,16 @@ def update_site(
 
     update_data = payload.model_dump(exclude_unset=True)
     for field_name, value in update_data.items():
-        if field_name == "name" and isinstance(value, str):
-            value = value.strip()
+        if field_name in {"name", "context_description"}:
+            if value is None:
+                continue
+            value = str(value).strip()
+        elif field_name == "evaluate_random_languages_with_llm":
+            if value is None:
+                continue
+            value = bool(value)
+        elif field_name == "is_active" and value is not None:
+            value = bool(value)
         setattr(site, field_name, value)
 
     try:

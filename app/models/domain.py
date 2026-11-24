@@ -31,8 +31,23 @@ MYSQL_TABLE_ARGS: dict[str, str] = {
 }
 
 
+class SchemaVersion(Base):
+    """Tracks applied database schema revisions for deterministic incremental migrations."""
+
+    __tablename__ = "schema_versions"
+    __table_args__ = MYSQL_TABLE_ARGS
+
+    version: Mapped[int] = mapped_column(
+        Integer, primary_key=True, autoincrement=False
+    )
+    description: Mapped[str] = mapped_column(String(255), nullable=False)
+    applied_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utcnow, nullable=False
+    )
+
+
 class MonitoredSite(Base):
-    """Institutional website configured for continuous anti-defacement monitoring."""
+    """Institutional website or data exchange portal configured for anti-defacement monitoring."""
 
     __tablename__ = "monitored_sites"
     __table_args__ = MYSQL_TABLE_ARGS
@@ -41,6 +56,12 @@ class MonitoredSite(Base):
     name: Mapped[str] = mapped_column(String(150), nullable=False)
     root_url: Mapped[str] = mapped_column(
         String(500), unique=True, index=True, nullable=False
+    )
+    context_description: Mapped[str] = mapped_column(
+        String(2000), nullable=False, default=""
+    )
+    evaluate_random_languages_with_llm: Mapped[bool] = mapped_column(
+        Boolean, default=True, nullable=False
     )
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     scan_interval_minutes: Mapped[int] = mapped_column(

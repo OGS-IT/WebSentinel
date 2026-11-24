@@ -10,6 +10,8 @@ class SiteBase(BaseModel):
 
     name: str = Field(..., min_length=2, max_length=150)
     root_url: str = Field(..., min_length=8, max_length=500)
+    context_description: str = Field(default="", max_length=2000)
+    evaluate_random_languages_with_llm: bool = Field(default=True)
     is_active: bool = Field(default=True)
     scan_interval_minutes: int = Field(default=60, ge=5, le=10080)
     max_pages: int = Field(default=15, ge=1, le=200)
@@ -34,6 +36,8 @@ class SiteUpdate(BaseModel):
 
     name: str | None = Field(default=None, min_length=2, max_length=150)
     root_url: str | None = Field(default=None, min_length=8, max_length=500)
+    context_description: str | None = Field(default=None, max_length=2000)
+    evaluate_random_languages_with_llm: bool | None = None
     is_active: bool | None = None
     scan_interval_minutes: int | None = Field(default=None, ge=5, le=10080)
     max_pages: int | None = Field(default=None, ge=1, le=200)

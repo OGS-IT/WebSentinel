@@ -107,9 +107,11 @@ def evaluate_page_against_baseline(
         db.add(new_baseline)
         db.commit()
 
-        # If this is one of the 2 randomly sampled languages, send to Tier 2 LLM
-        # to detect potential language-specific cloaking even on first observation.
+        # For extra (randomly sampled) languages without baseline, check site policy:
+        # - evaluate_random_languages_with_llm == True  -> invoke Qwen LLM against cloaking
+        # - evaluate_random_languages_with_llm == False -> accept DOM-normalized page as valid baseline
         is_random_lang = artifact.language not in MANDATORY_LANGUAGES
+        should_invoke = bool(is_random_lang and site.evaluate_random_languages_with_llm)
         return HeuristicEvaluation(
             is_baseline_created=True,
             heuristic_changed=False,
@@ -118,9 +120,9 @@ def evaluate_page_against_baseline(
             diff_patch_path=None,
             diff_patch_text=None,
             new_external_domains=[],
-            should_invoke_llm=is_random_lang,
+            should_invoke_llm=should_invoke,
             llm_trigger_reason="initial_random_language_cloaking_check"
-            if is_random_lang
+            if should_invoke
             else None,
         )
 

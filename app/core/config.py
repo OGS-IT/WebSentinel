@@ -46,6 +46,7 @@ class Settings(BaseSettings):
     )
     QWEN_API_KEY: str = Field(default="")
     QWEN_MODEL_NAME: str = Field(default="qwen-plus")
+    QWEN_TIMEOUT_SECONDS: float = Field(default=3600.0, ge=10.0, le=7200.0)
 
     ARTIFACTS_DIR: str = Field(default="data/artifacts")
     MAX_PAGES_PER_SITE: int = Field(default=15, ge=1, le=200)

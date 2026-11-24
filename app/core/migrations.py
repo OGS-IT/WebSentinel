@@ -1,0 +1,493 @@
+"""Deterministic database schema versioning and incremental migration engine (MySQL/MariaDB & SQLite)."""
+
+import argparse
+import logging
+import re
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from sqlalchemy import inspect, text
+from sqlalchemy.engine import Connection, Engine, Inspector
+
+from app.core.database import Base, engine
+from app.models.domain import SchemaVersion, utcnow
+
+logger = logging.getLogger(__name__)
+
+TARGET_SCHEMA_VERSION: int = 3
+BASELINE_V1_DESCRIPTION: str = "Baseline v1.0.0 schema"
+
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _validate_identifier(identifier: str) -> str:
+    """Guard against SQL injection in dynamic DDL identifiers."""
+    if not _IDENTIFIER_RE.match(identifier):
+        raise ValueError(f"Unsafe SQL identifier: {identifier!r}")
+    return identifier
+
+
+def _quote_ident(conn: Connection, identifier: str) -> str:
+    """Return dialect-appropriate quoted SQL identifier."""
+    safe = _validate_identifier(identifier)
+    if conn.dialect.name in {"mysql", "mariadb"}:
+        return f"`{safe}`"
+    return f'"{safe}"'
+
+
+def table_exists(conn: Connection, table_name: str) -> bool:
+    """Return True if table_name exists in the target database."""
+    inspector = inspect(conn)
+    return table_name in set(inspector.get_table_names())
+
+
+def column_exists(conn: Connection, table_name: str, column_name: str) -> bool:
+    """Return True if column_name exists on table_name."""
+    inspector = inspect(conn)
+    if table_name not in set(inspector.get_table_names()):
+        return False
+    columns = {col["name"] for col in inspector.get_columns(table_name)}
+    return column_name in columns
+
+
+def add_column(
+    conn: Connection,
+    table_name: str,
+    column_name: str,
+    mysql_definition: str,
+    sqlite_definition: str | None = None,
+) -> bool:
+    """Idempotently add a column to table_name across MySQL/MariaDB and SQLite."""
+    if not table_exists(conn, table_name):
+        logger.warning("Table %s does not exist; skipping ADD COLUMN %s.", table_name, column_name)
+        return False
+    if column_exists(conn, table_name, column_name):
+        logger.info("Column %s.%s already exists; skipping ADD COLUMN.", table_name, column_name)
+        return False
+
+    q_table = _quote_ident(conn, table_name)
+    q_col = _quote_ident(conn, column_name)
+    col_def = (
+        mysql_definition
+        if conn.dialect.name in {"mysql", "mariadb"}
+        else (sqlite_definition or mysql_definition)
+    )
+    ddl = f"ALTER TABLE {q_table} ADD COLUMN {q_col} {col_def}"
+    conn.execute(text(ddl))
+    logger.info("Executed DDL: %s", ddl)
+    return True
+
+
+def modify_column(
+    conn: Connection,
+    table_name: str,
+    column_name: str,
+    mysql_definition: str,
+    sqlite_definition: str | None = None,
+) -> bool:
+    """Modify an existing column definition on MySQL/MariaDB (with SQLite compatibility fallback)."""
+    if not column_exists(conn, table_name, column_name):
+        logger.warning(
+            "Column %s.%s does not exist; skipping MODIFY COLUMN.", table_name, column_name
+        )
+        return False
+
+    q_table = _quote_ident(conn, table_name)
+    q_col = _quote_ident(conn, column_name)
+
+    if conn.dialect.name in {"mysql", "mariadb"}:
+        ddl = f"ALTER TABLE {q_table} MODIFY COLUMN {q_col} {mysql_definition}"
+        conn.execute(text(ddl))
+        logger.info("Executed DDL: %s", ddl)
+        return True
+
+    # SQLite fallback: rebuild table preserving existing rows if definition changed
+    col_def = sqlite_definition or mysql_definition
+    inspector = inspect(conn)
+    existing_cols = inspector.get_columns(table_name)
+    pk_cols = set(inspector.get_pk_constraint(table_name).get("constrained_columns") or [])
+
+    temp_table = f"{table_name}__mig_tmp"
+    q_temp = _quote_ident(conn, temp_table)
+
+    col_defs_sql: list[str] = []
+    col_names_quoted: list[str] = []
+    for col in existing_cols:
+        c_name = col["name"]
+        qc = _quote_ident(conn, c_name)
+        col_names_quoted.append(qc)
+        if c_name == column_name:
+            col_defs_sql.append(f"{qc} {col_def}")
+        else:
+            c_type = str(col["type"])
+            nullable_sql = "" if col.get("nullable", True) else " NOT NULL"
+            default_val = col.get("default")
+            default_sql = f" DEFAULT {default_val}" if default_val is not None else ""
+            pk_sql = " PRIMARY KEY" if c_name in pk_cols and len(pk_cols) == 1 else ""
+            col_defs_sql.append(f"{qc} {c_type}{pk_sql}{nullable_sql}{default_sql}")
+
+    if len(pk_cols) > 1:
+        pk_list = ", ".join(_quote_ident(conn, pk) for pk in pk_cols)
+        col_defs_sql.append(f"PRIMARY KEY ({pk_list})")
+
+    cols_csv = ", ".join(col_names_quoted)
+    conn.execute(text(f"CREATE TABLE {q_temp} ({', '.join(col_defs_sql)})"))
+    conn.execute(text(f"INSERT INTO {q_temp} ({cols_csv}) SELECT {cols_csv} FROM {q_table}"))
+    conn.execute(text(f"DROP TABLE {q_table}"))
+    conn.execute(text(f"ALTER TABLE {q_temp} RENAME TO {q_table}"))
+    logger.info("Rebuilt SQLite table %s to modify column %s.", table_name, column_name)
+    return True
+
+
+def drop_column(conn: Connection, table_name: str, column_name: str) -> bool:
+    """Idempotently drop a column from table_name across MySQL/MariaDB and SQLite."""
+    if not column_exists(conn, table_name, column_name):
+        logger.info("Column %s.%s does not exist; skipping DROP COLUMN.", table_name, column_name)
+        return False
+
+    q_table = _quote_ident(conn, table_name)
+    q_col = _quote_ident(conn, column_name)
+    ddl = f"ALTER TABLE {q_table} DROP COLUMN {q_col}"
+    conn.execute(text(ddl))
+    logger.info("Executed DDL: %s", ddl)
+    return True
+
+
+@dataclass(frozen=True)
+class MigrationRevision:
+    """Represents a single reversible database schema migration step."""
+
+    version: int
+    description: str
+    upgrade: Callable[[Connection, Inspector], None]
+    downgrade: Callable[[Connection, Inspector], None]
+
+
+def _upgrade_v1_to_v2(conn: Connection, inspector: Inspector) -> None:
+    """Add site operational context description and random-language LLM evaluation policy."""
+    _ = inspector
+    add_column(
+        conn=conn,
+        table_name="monitored_sites",
+        column_name="context_description",
+        mysql_definition="VARCHAR(2000) NOT NULL DEFAULT ''",
+        sqlite_definition="VARCHAR(2000) NOT NULL DEFAULT ''",
+    )
+    add_column(
+        conn=conn,
+        table_name="monitored_sites",
+        column_name="evaluate_random_languages_with_llm",
+        mysql_definition="TINYINT(1) NOT NULL DEFAULT 1",
+        sqlite_definition="BOOLEAN NOT NULL DEFAULT 1",
+    )
+
+
+def _downgrade_v2_to_v1(conn: Connection, inspector: Inspector) -> None:
+    """Drop v2 columns from monitored_sites and delete version 2 record from schema_versions."""
+    _ = inspector
+    drop_column(
+        conn=conn,
+        table_name="monitored_sites",
+        column_name="evaluate_random_languages_with_llm",
+    )
+    drop_column(
+        conn=conn,
+        table_name="monitored_sites",
+        column_name="context_description",
+    )
+    if table_exists(conn, "schema_versions"):
+        conn.execute(text("DELETE FROM schema_versions WHERE version = :ver"), {"ver": 2})
+
+
+def _upgrade_v2_to_v3(conn: Connection, inspector: Inspector) -> None:
+    """Idempotently verify v2 columns, normalize NULL values, and realign MySQL/MariaDB definitions."""
+    _ = inspector
+    add_column(
+        conn=conn,
+        table_name="monitored_sites",
+        column_name="context_description",
+        mysql_definition="VARCHAR(2000) NOT NULL DEFAULT ''",
+        sqlite_definition="VARCHAR(2000) NOT NULL DEFAULT ''",
+    )
+    add_column(
+        conn=conn,
+        table_name="monitored_sites",
+        column_name="evaluate_random_languages_with_llm",
+        mysql_definition="TINYINT(1) NOT NULL DEFAULT 1",
+        sqlite_definition="BOOLEAN NOT NULL DEFAULT 1",
+    )
+
+    if table_exists(conn, "monitored_sites"):
+        conn.execute(
+            text("UPDATE monitored_sites SET context_description = '' WHERE context_description IS NULL")
+        )
+        conn.execute(
+            text(
+                "UPDATE monitored_sites SET evaluate_random_languages_with_llm = 1 "
+                "WHERE evaluate_random_languages_with_llm IS NULL"
+            )
+        )
+
+    if conn.dialect.name in {"mysql", "mariadb"}:
+        modify_column(
+            conn=conn,
+            table_name="monitored_sites",
+            column_name="context_description",
+            mysql_definition="VARCHAR(2000) NOT NULL DEFAULT ''",
+        )
+        modify_column(
+            conn=conn,
+            table_name="monitored_sites",
+            column_name="evaluate_random_languages_with_llm",
+            mysql_definition="TINYINT(1) NOT NULL DEFAULT 1",
+        )
+
+
+def _downgrade_v3_to_v2(conn: Connection, inspector: Inspector) -> None:
+    """Remove version 3 record from schema_versions, reverting tracked state to revision v2."""
+    _ = inspector
+    if table_exists(conn, "schema_versions"):
+        conn.execute(text("DELETE FROM schema_versions WHERE version = :ver"), {"ver": 3})
+
+
+MIGRATIONS: list[MigrationRevision] = [
+    MigrationRevision(
+        version=2,
+        description="Add context_description and evaluate_random_languages_with_llm to monitored_sites",
+        upgrade=_upgrade_v1_to_v2,
+        downgrade=_downgrade_v2_to_v1,
+    ),
+    MigrationRevision(
+        version=3,
+        description="Normalize monitored_sites context_description and evaluate_random_languages_with_llm columns and defaults",
+        upgrade=_upgrade_v2_to_v3,
+        downgrade=_downgrade_v3_to_v2,
+    ),
+]
+
+
+def _record_schema_version(conn: Connection, version: int, description: str) -> None:
+    """Insert or update a schema_versions row."""
+    exists = conn.execute(
+        text("SELECT 1 FROM schema_versions WHERE version = :ver"),
+        {"ver": version},
+    ).scalar()
+    if exists:
+        conn.execute(
+            text(
+                "UPDATE schema_versions SET description = :desc, applied_at = :ts WHERE version = :ver"
+            ),
+            {"ver": version, "desc": description, "ts": utcnow()},
+        )
+    else:
+        conn.execute(
+            text(
+                "INSERT INTO schema_versions (version, description, applied_at) "
+                "VALUES (:ver, :desc, :ts)"
+            ),
+            {"ver": version, "desc": description, "ts": utcnow()},
+        )
+
+
+def get_current_schema_version(target_engine: Engine | None = None) -> int | None:
+    """Return MAX(version) from schema_versions, or None if schema_versions does not exist."""
+    bind_engine = target_engine or engine
+    try:
+        with bind_engine.connect() as conn:
+            if not table_exists(conn, "schema_versions"):
+                return None
+            max_ver = conn.execute(text("SELECT MAX(version) FROM schema_versions")).scalar()
+            return int(max_ver) if max_ver is not None else None
+    except Exception as exc:
+        logger.warning("Unable to read db_schema_version: %s", exc)
+        return None
+
+
+def _get_description_for_version(version: int) -> str:
+    if version == 1:
+        return BASELINE_V1_DESCRIPTION
+    for mig in MIGRATIONS:
+        if mig.version == version:
+            return mig.description
+    return f"Schema revision v{version}"
+
+
+def run_migrations(
+    target_engine: Engine | None = None,
+    target_version: int = TARGET_SCHEMA_VERSION,
+) -> int:
+    """Execute deterministic schema initialization or incremental upgrades up to target_version."""
+    import app.models.domain  # noqa: F401 - ensure all ORM models are registered
+
+    bind_engine = target_engine or engine
+
+    with bind_engine.begin() as conn:
+        existing_tables = set(inspect(conn).get_table_names())
+        has_schema_versions = "schema_versions" in existing_tables
+        has_monitored_sites = "monitored_sites" in existing_tables
+
+        # Scenario A: Fresh empty database -> create full latest schema and stamp target_version
+        if not has_schema_versions and not has_monitored_sites:
+            Base.metadata.create_all(bind=conn)
+            _record_schema_version(
+                conn=conn,
+                version=target_version,
+                description=_get_description_for_version(target_version),
+            )
+            logger.info(
+                "Initialized fresh database schema directly at version %s.", target_version
+            )
+            return target_version
+
+        # Scenario B: Pre-existing v1.0.0 database (monitored_sites exists, schema_versions absent)
+        if not has_schema_versions and has_monitored_sites:
+            SchemaVersion.__table__.create(bind=conn, checkfirst=True)
+            _record_schema_version(
+                conn=conn,
+                version=1,
+                description=BASELINE_V1_DESCRIPTION,
+            )
+            current_version = 1
+            logger.info("Registered pre-existing v1.0.0 database at baseline schema version 1.")
+        else:
+            # Scenario C: Already versioned database
+            max_ver = conn.execute(text("SELECT MAX(version) FROM schema_versions")).scalar()
+            if max_ver is None:
+                if has_monitored_sites:
+                    _record_schema_version(conn, 1, BASELINE_V1_DESCRIPTION)
+                    current_version = 1
+                else:
+                    Base.metadata.create_all(bind=conn)
+                    _record_schema_version(
+                        conn, target_version, _get_description_for_version(target_version)
+                    )
+                    return target_version
+            else:
+                current_version = int(max_ver)
+
+        # Apply any pending migrations in ascending version order
+        pending = [
+            m for m in sorted(MIGRATIONS, key=lambda x: x.version)
+            if current_version < m.version <= target_version
+        ]
+        for migration in pending:
+            logger.info(
+                "Applying database migration v%s -> v%s: %s",
+                current_version,
+                migration.version,
+                migration.description,
+            )
+            migration.upgrade(conn, inspect(conn))
+            _record_schema_version(
+                conn=conn,
+                version=migration.version,
+                description=migration.description,
+            )
+            current_version = migration.version
+
+        # Ensure any newly added tables in metadata also exist
+        Base.metadata.create_all(bind=conn)
+        return current_version
+
+
+def downgrade_migrations(
+    target_engine: Engine | None = None,
+    target_version: int = 1,
+) -> int:
+    """Roll back applied migrations in descending order down to target_version."""
+    bind_engine = target_engine or engine
+
+    with bind_engine.begin() as conn:
+        if not table_exists(conn, "schema_versions"):
+            raise RuntimeError("Table 'schema_versions' does not exist; cannot downgrade.")
+
+        max_ver = conn.execute(text("SELECT MAX(version) FROM schema_versions")).scalar()
+        current_version = int(max_ver) if max_ver is not None else 1
+
+        if current_version <= target_version:
+            logger.info(
+                "Database already at version %s (target downgrade %s); nothing to do.",
+                current_version,
+                target_version,
+            )
+            return current_version
+
+        to_rollback = [
+            m for m in sorted(MIGRATIONS, key=lambda x: x.version, reverse=True)
+            if target_version < m.version <= current_version
+        ]
+        for migration in to_rollback:
+            logger.info(
+                "Rolling back database migration v%s: %s",
+                migration.version,
+                migration.description,
+            )
+            migration.downgrade(conn, inspect(conn))
+            conn.execute(
+                text("DELETE FROM schema_versions WHERE version = :ver"),
+                {"ver": migration.version},
+            )
+
+        new_max = conn.execute(text("SELECT MAX(version) FROM schema_versions")).scalar()
+        if new_max is None:
+            _record_schema_version(
+                conn=conn,
+                version=target_version,
+                description=_get_description_for_version(target_version),
+            )
+            return target_version
+        return int(new_max)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint: python -m app.core.migrations [status|upgrade|downgrade]."""
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    parser = argparse.ArgumentParser(
+        description="OGS Web Integrity Sentinel - Database Schema Migration CLI"
+    )
+    parser.add_argument(
+        "command",
+        nargs="?",
+        default="status",
+        choices=["status", "upgrade", "downgrade"],
+        help="Migration action to execute (default: status)",
+    )
+    parser.add_argument(
+        "--target-version",
+        type=int,
+        default=None,
+        help="Explicit target schema version for upgrade or downgrade",
+    )
+    args = parser.parse_args(argv)
+
+    if args.command == "status":
+        current = get_current_schema_version(engine)
+        print(f"Current DB schema version : {current if current is not None else 'uninitialized'}")
+        print(f"Target application version: {TARGET_SCHEMA_VERSION}")
+        with engine.connect() as conn:
+            if table_exists(conn, "schema_versions"):
+                rows = conn.execute(
+                    text("SELECT version, description, applied_at FROM schema_versions ORDER BY version ASC")
+                ).fetchall()
+                for row in rows:
+                    print(f"  - v{row[0]} | {row[2]} | {row[1]}")
+        return 0
+
+    if args.command == "upgrade":
+        dest = args.target_version if args.target_version is not None else TARGET_SCHEMA_VERSION
+        final_ver = run_migrations(engine, target_version=dest)
+        print(f"Database upgraded successfully to schema version v{final_ver}.")
+        return 0
+
+    if args.command == "downgrade":
+        dest = args.target_version if args.target_version is not None else 1
+        final_ver = downgrade_migrations(engine, target_version=dest)
+        print(f"Database downgraded successfully to schema version v{final_ver}.")
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

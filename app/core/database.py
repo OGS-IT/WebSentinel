@@ -1,4 +1,4 @@
-"""SQLAlchemy 2.0 database engine, session management, and initialization."""
+"""SQLAlchemy 2.0 database engine, session management, and versioned initialization."""
 
 from collections.abc import Generator
 from typing import Any
@@ -55,8 +55,8 @@ def get_db() -> Generator[Session, None, None]:
 
 
 def init_db(target_engine: Engine | None = None) -> None:
-    """Create all database tables if they do not exist yet."""
-    import app.models.domain  # noqa: F401 - ensure ORM models are registered on Base.metadata
+    """Initialize database schema and execute deterministic incremental migrations."""
+    from app.core.migrations import run_migrations
 
     bind_engine = target_engine or engine
-    Base.metadata.create_all(bind=bind_engine)
+    run_migrations(bind_engine)

@@ -1,5 +1,5 @@
 /**
- * OGS Web Integrity Sentinel - Alpine.js SPA Controller
+ * OGS Web Integrity Sentinel (v2.0.1) - Alpine.js SPA Controller
  * Consumes exclusively /api/v1/* endpoints.
  */
 function sentinelApp() {
@@ -33,10 +33,13 @@ function sentinelApp() {
 
     siteModalOpen: false,
     editingSiteId: null,
+    loadingSiteForm: false,
     savingSite: false,
     siteForm: {
       name: "",
       root_url: "",
+      context_description: "",
+      evaluate_random_languages_with_llm: true,
       is_active: true,
       scan_interval_minutes: 60,
       max_pages: 15,
@@ -172,46 +175,102 @@ function sentinelApp() {
       }
     },
 
-    openSiteModal(site) {
+    async openSiteModal(site) {
       if (site) {
-        this.editingSiteId = site.id;
-        this.siteForm = {
-          name: site.name,
-          root_url: site.root_url,
-          is_active: site.is_active,
-          scan_interval_minutes: site.scan_interval_minutes,
-          max_pages: site.max_pages,
-          crawl_depth: site.crawl_depth,
-          diff_threshold: site.diff_threshold,
-        };
+        const targetId = site.id;
+        this.editingSiteId = targetId;
+        Object.assign(this.siteForm, {
+          name: site.name ?? "",
+          root_url: site.root_url ?? "",
+          context_description: site.context_description ?? "",
+          evaluate_random_languages_with_llm:
+            site.evaluate_random_languages_with_llm !== undefined &&
+            site.evaluate_random_languages_with_llm !== null
+              ? Boolean(site.evaluate_random_languages_with_llm)
+              : true,
+          is_active:
+            site.is_active !== undefined && site.is_active !== null
+              ? Boolean(site.is_active)
+              : true,
+          scan_interval_minutes: Number(site.scan_interval_minutes ?? 60),
+          max_pages: Number(site.max_pages ?? 15),
+          crawl_depth: Number(site.crawl_depth ?? 2),
+          diff_threshold: Number(site.diff_threshold ?? 2.0),
+        });
+        this.siteModalOpen = true;
+        this.loadingSiteForm = true;
+
+        try {
+          const freshSite = await this.apiFetch(`/api/v1/sites/${targetId}`);
+          if (this.siteModalOpen && this.editingSiteId === targetId && freshSite) {
+            Object.assign(this.siteForm, {
+              name: freshSite.name ?? "",
+              root_url: freshSite.root_url ?? "",
+              context_description: freshSite.context_description ?? "",
+              evaluate_random_languages_with_llm: Boolean(
+                freshSite.evaluate_random_languages_with_llm
+              ),
+              is_active: Boolean(freshSite.is_active),
+              scan_interval_minutes: Number(freshSite.scan_interval_minutes ?? 60),
+              max_pages: Number(freshSite.max_pages ?? 15),
+              crawl_depth: Number(freshSite.crawl_depth ?? 2),
+              diff_threshold: Number(freshSite.diff_threshold ?? 2.0),
+            });
+            const idx = this.sites.findIndex((s) => s.id === targetId);
+            if (idx !== -1) {
+              this.sites[idx] = freshSite;
+            }
+          }
+        } catch (err) {
+          this.notify(`Impossibile aggiornare i dati dal server: ${err.message}`, "error");
+        } finally {
+          this.loadingSiteForm = false;
+        }
       } else {
         this.editingSiteId = null;
-        this.siteForm = {
+        this.loadingSiteForm = false;
+        Object.assign(this.siteForm, {
           name: "",
           root_url: "",
+          context_description: "",
+          evaluate_random_languages_with_llm: true,
           is_active: true,
           scan_interval_minutes: 60,
           max_pages: 15,
           crawl_depth: 2,
           diff_threshold: 2.0,
-        };
+        });
+        this.siteModalOpen = true;
       }
-      this.siteModalOpen = true;
     },
 
     async saveSite() {
       this.savingSite = true;
+      const payload = {
+        name: String(this.siteForm.name || "").trim(),
+        root_url: String(this.siteForm.root_url || "").trim(),
+        context_description: String(this.siteForm.context_description ?? "").trim(),
+        evaluate_random_languages_with_llm: Boolean(
+          this.siteForm.evaluate_random_languages_with_llm
+        ),
+        is_active: Boolean(this.siteForm.is_active),
+        scan_interval_minutes: Number(this.siteForm.scan_interval_minutes),
+        max_pages: Number(this.siteForm.max_pages),
+        crawl_depth: Number(this.siteForm.crawl_depth),
+        diff_threshold: Number(this.siteForm.diff_threshold),
+      };
+
       try {
         if (this.editingSiteId) {
           await this.apiFetch(`/api/v1/sites/${this.editingSiteId}`, {
             method: "PATCH",
-            body: JSON.stringify(this.siteForm),
+            body: JSON.stringify(payload),
           });
           this.notify("Configurazione sito aggiornata.", "success");
         } else {
           await this.apiFetch("/api/v1/sites", {
             method: "POST",
-            body: JSON.stringify(this.siteForm),
+            body: JSON.stringify(payload),
           });
           this.notify("Nuovo sito istituzionale aggiunto al monitoraggio.", "success");
         }
