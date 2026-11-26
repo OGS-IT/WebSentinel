@@ -9,6 +9,7 @@ from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.locales import DEFAULT_STATIC_LANGUAGE
 from app.core.security import AuthenticatedUser, get_current_user, require_roles
 from app.models.domain import (
     MonitoredSite,
@@ -98,6 +99,9 @@ def get_scan_detail(
     site = db.execute(
         select(MonitoredSite).where(MonitoredSite.id == scan.site_id)
     ).scalar_one()
+    site_static_lang = (
+        str(site.static_language or DEFAULT_STATIC_LANGUAGE).strip() or DEFAULT_STATIC_LANGUAGE
+    )
 
     baselines = (
         db.execute(select(PageBaseline).where(PageBaseline.site_id == scan.site_id))
@@ -120,13 +124,23 @@ def get_scan_detail(
 
     enriched_results: list[ScanPageResultResponse] = []
     for item in raw_results:
-        matched_baseline = baseline_map.get((item.page_url, item.language))
+        matched_baseline = baseline_map.get((item.page_url, site_static_lang))
+        if matched_baseline is None and item.language != site_static_lang:
+            matched_baseline = baseline_map.get((item.page_url, item.language))
+
+        is_static = item.language == site_static_lang
+        compared_lang = (
+            matched_baseline.language if matched_baseline is not None else site_static_lang
+        )
+
         enriched_results.append(
             ScanPageResultResponse(
                 id=item.id,
                 scan_id=item.scan_id,
                 page_url=item.page_url,
                 language=item.language,
+                is_static_language=is_static,
+                compared_baseline_language=compared_lang,
                 http_status=item.http_status,
                 is_baseline_created=item.is_baseline_created,
                 heuristic_changed=item.heuristic_changed,
@@ -153,6 +167,7 @@ def get_scan_detail(
         site_id=scan.site_id,
         site_name=site.name,
         site_root_url=site.root_url,
+        site_static_language=site_static_lang,
         triggered_by=scan.triggered_by,
         status=scan.status,
         overall_verdict=scan.overall_verdict,
@@ -174,7 +189,7 @@ def approve_page_as_baseline(
     db: Session = Depends(get_db),
     current_user: AuthenticatedUser = Depends(require_roles(["Admin", "Operator"])),
 ) -> BaselineApproveResponse:
-    """Promote the captured artifacts of a ScanPageResult to the new PageBaseline."""
+    """Promote the captured artifacts of a static-language ScanPageResult to the new PageBaseline."""
     page_result = db.execute(
         select(ScanPageResult).where(ScanPageResult.id == page_result_id)
     ).scalar_one_or_none()
@@ -187,6 +202,22 @@ def approve_page_as_baseline(
     scan = db.execute(
         select(ScanExecution).where(ScanExecution.id == page_result.scan_id)
     ).scalar_one()
+
+    site = db.execute(
+        select(MonitoredSite).where(MonitoredSite.id == scan.site_id)
+    ).scalar_one()
+    site_static_lang = (
+        str(site.static_language or DEFAULT_STATIC_LANGUAGE).strip() or DEFAULT_STATIC_LANGUAGE
+    )
+
+    if page_result.language != site_static_lang:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Le lingue randomiche ({page_result.language}) non creano baseline: "
+                f"approva la baseline dalla lingua statica di riferimento ({site_static_lang})."
+            ),
+        )
 
     norm_path = Path(page_result.normalized_text_path)
     if not norm_path.exists():
@@ -203,7 +234,7 @@ def approve_page_as_baseline(
         select(PageBaseline).where(
             PageBaseline.site_id == scan.site_id,
             PageBaseline.page_url == page_result.page_url,
-            PageBaseline.language == page_result.language,
+            PageBaseline.language == site_static_lang,
         )
     ).scalar_one_or_none()
 
@@ -211,7 +242,7 @@ def approve_page_as_baseline(
         baseline = PageBaseline(
             site_id=scan.site_id,
             page_url=page_result.page_url,
-            language=page_result.language,
+            language=site_static_lang,
             content_hash=new_hash,
             normalized_text_path=page_result.normalized_text_path,
             raw_html_path=page_result.raw_html_path,
@@ -292,17 +323,35 @@ def get_page_artifact(
         scan = db.execute(
             select(ScanExecution).where(ScanExecution.id == page_result.scan_id)
         ).scalar_one()
+        site = db.execute(
+            select(MonitoredSite).where(MonitoredSite.id == scan.site_id)
+        ).scalar_one()
+        site_static_lang = (
+            str(site.static_language or DEFAULT_STATIC_LANGUAGE).strip()
+            or DEFAULT_STATIC_LANGUAGE
+        )
+
         baseline = db.execute(
             select(PageBaseline).where(
                 PageBaseline.site_id == scan.site_id,
                 PageBaseline.page_url == page_result.page_url,
-                PageBaseline.language == page_result.language,
+                PageBaseline.language == site_static_lang,
             )
         ).scalar_one_or_none()
+
+        if baseline is None and page_result.language != site_static_lang:
+            baseline = db.execute(
+                select(PageBaseline).where(
+                    PageBaseline.site_id == scan.site_id,
+                    PageBaseline.page_url == page_result.page_url,
+                    PageBaseline.language == page_result.language,
+                )
+            ).scalar_one_or_none()
+
         if baseline is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail="No baseline stored yet for this page and language.",
+                detail="No static baseline stored yet for this page.",
             )
         baseline_paths = {
             "screenshot": baseline.screenshot_path,

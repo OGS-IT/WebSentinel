@@ -16,20 +16,14 @@ from bs4 import BeautifulSoup, Comment
 from playwright.async_api import Browser, async_playwright
 
 from app.core.config import get_settings
+from app.core.locales import (
+    DEFAULT_RANDOM_LANGUAGES_COUNT,
+    DEFAULT_STATIC_LANGUAGE,
+    SUPPORTED_LOCALE_CODES,
+    is_supported_locale,
+)
 
 logger = logging.getLogger(__name__)
-
-MANDATORY_LANGUAGES: list[str] = ["it-IT", "en-US"]
-RANDOM_LANGUAGE_POOL: list[str] = [
-    "fr-FR",
-    "de-DE",
-    "es-ES",
-    "pt-PT",
-    "ja-JP",
-    "zh-CN",
-    "ru-RU",
-    "ar-SA",
-]
 
 IGNORED_EXTENSIONS = {
     ".pdf",
@@ -124,10 +118,24 @@ class CrawledPageArtifact:
     error: str | None = None
 
 
-def select_scan_languages() -> list[str]:
-    """Always return ['it-IT', 'en-US'] plus 2 randomly sampled languages per scan."""
-    extra = random.sample(RANDOM_LANGUAGE_POOL, 2)
-    return [*MANDATORY_LANGUAGES, *extra]
+def select_scan_languages(
+    static_language: str = DEFAULT_STATIC_LANGUAGE,
+    random_languages_count: int = DEFAULT_RANDOM_LANGUAGES_COUNT,
+) -> list[str]:
+    """Return [static_language] followed by N distinct randomly sampled locales from the full catalog."""
+    normalized_static = (static_language or "").strip()
+    if not is_supported_locale(normalized_static):
+        normalized_static = DEFAULT_STATIC_LANGUAGE
+
+    candidate_pool = [code for code in SUPPORTED_LOCALE_CODES if code != normalized_static]
+    try:
+        requested_count = int(random_languages_count)
+    except (TypeError, ValueError):
+        requested_count = DEFAULT_RANDOM_LANGUAGES_COUNT
+
+    sample_size = min(max(0, requested_count), len(candidate_pool))
+    extra_random = random.sample(candidate_pool, sample_size) if sample_size > 0 else []
+    return [normalized_static, *extra_random]
 
 
 def normalize_url(raw_url: str) -> str:
@@ -277,7 +285,7 @@ async def fetch_sitemap_urls(root_url: str, max_urls: int = 50) -> list[str]:
             logger.debug("Sitemap fetch/parse skipped for %s: %s", url, exc)
 
     async with httpx.AsyncClient(
-        headers={"User-Agent": "OGS-Web-Integrity-Sentinel/1.0"}
+        headers={"User-Agent": "OGS-Web-Integrity-Sentinel/2.1"}
     ) as client:
         await _parse_xml_url(client, sitemap_url)
 
@@ -289,10 +297,16 @@ async def discover_site_pages(
     root_url: str,
     max_pages: int,
     crawl_depth: int,
+    reference_language: str = DEFAULT_STATIC_LANGUAGE,
 ) -> list[str]:
     """Discover internal pages up to crawl_depth and max_pages via <a href> and /sitemap.xml."""
     normalized_root = normalize_url(root_url)
     root_host = urlparse(normalized_root).netloc.lower()
+    ref_lang = (
+        reference_language.strip()
+        if is_supported_locale((reference_language or "").strip())
+        else DEFAULT_STATIC_LANGUAGE
+    )
 
     visited: set[str] = set()
     ordered_pages: list[str] = []
@@ -304,10 +318,10 @@ async def discover_site_pages(
             queue.append((sm_url, 1))
 
     context = await browser.new_context(
-        locale="it-IT",
-        extra_http_headers={"Accept-Language": "it-IT,it;q=0.9,en;q=0.8"},
+        locale=ref_lang,
+        extra_http_headers={"Accept-Language": f"{ref_lang},en;q=0.8"},
         viewport={"width": 1440, "height": 900},
-        user_agent="Mozilla/5.0 (compatible; OGS-Web-Integrity-Sentinel/1.0; +https://www.ogs.it)",
+        user_agent="Mozilla/5.0 (compatible; OGS-Web-Integrity-Sentinel/2.1; +https://www.ogs.it)",
     )
     page = await context.new_page()
 
@@ -328,7 +342,6 @@ async def discover_site_pages(
                 except Exception:
                     await page.wait_for_timeout(1200)
 
-                # Prioritize navigation links (<nav>, <header>, menu containers) first
                 links_data: list[dict[str, object]] = await page.evaluate(
                     """() => {
                         const anchors = Array.from(document.querySelectorAll('a[href]'));
@@ -393,7 +406,7 @@ async def capture_page_for_language(
         locale=language,
         extra_http_headers={"Accept-Language": f"{language},en;q=0.7"},
         viewport={"width": 1440, "height": 900},
-        user_agent="Mozilla/5.0 (compatible; OGS-Web-Integrity-Sentinel/1.0; +https://www.ogs.it)",
+        user_agent="Mozilla/5.0 (compatible; OGS-Web-Integrity-Sentinel/2.1; +https://www.ogs.it)",
     )
     page = await context.new_page()
 
@@ -456,8 +469,9 @@ async def crawl_site(
     crawl_depth: int,
     languages: list[str],
 ) -> list[CrawledPageArtifact]:
-    """Discover pages and capture all (page_url, language) combinations via Playwright."""
+    """Discover pages using the static reference locale and capture all (page_url, language) pairs."""
     results: list[CrawledPageArtifact] = []
+    ref_lang = languages[0] if languages else DEFAULT_STATIC_LANGUAGE
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(
@@ -470,6 +484,7 @@ async def crawl_site(
                 root_url=root_url,
                 max_pages=max_pages,
                 crawl_depth=crawl_depth,
+                reference_language=ref_lang,
             )
             if not discovered_pages:
                 discovered_pages = [normalize_url(root_url)]

@@ -178,7 +178,7 @@
             <div class="px-6 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
               <div>
                 <h2 class="text-base font-semibold text-slate-900">Portali Web Istituzionali Monitorati</h2>
-                <p class="text-xs text-slate-500">Controllo multi-lingua automatico (it-IT, en-US + 2 lingue casuali) e analisi semantica Qwen LLM contestuale</p>
+                <p class="text-xs text-slate-500">Controllo multi-lingua automatico (lingua statica di riferimento + N lingue randomiche) e analisi semantica Qwen LLM contestuale</p>
               </div>
               <button
                 x-show="canManage"
@@ -234,13 +234,15 @@
                           ></p>
                         </template>
 
-                        <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-400 mt-1">
-                          <span x-text="'Max ' + site.max_pages + ' pagine · Profondità ' + site.crawl_depth + ' · Soglia diff ' + site.diff_threshold + '%'"></span>
+                        <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-500 mt-1.5">
+                          <span class="font-mono font-semibold text-slate-700 bg-slate-100 px-1.5 py-0.2 rounded border border-slate-200" x-text="'Lingua rif.: ' + (site.static_language || 'en-US') + ' · +' + (site.random_languages_count ?? 2) + ' random'"></span>
+                          <span>·</span>
+                          <span class="text-slate-400" x-text="'Max ' + site.max_pages + ' pagine · Profondità ' + site.crawl_depth + ' · Soglia diff ' + site.diff_threshold + '%'"></span>
                           <span>·</span>
                           <span
                             class="font-medium"
                             :class="site.evaluate_random_languages_with_llm ? 'text-sky-700' : 'text-slate-500'"
-                            x-text="site.evaluate_random_languages_with_llm ? 'Lingue extra senza baseline: Verifica LLM attiva' : 'Lingue extra senza baseline: Baseline diretta (DOM)'"
+                            x-text="site.evaluate_random_languages_with_llm ? 'Diff lingue random: Verifica LLM attiva' : 'Diff lingue random: Solo euristico'"
                           ></span>
                         </div>
                       </td>
@@ -424,6 +426,7 @@
                 </div>
                 <p class="text-xs text-slate-500 mt-1">
                   Trigger: <strong x-text="scanDetail?.triggered_by"></strong> ·
+                  Lingua statica baseline: <strong class="font-mono" x-text="scanDetail?.site_static_language"></strong> ·
                   Avvio: <span x-text="formatDateTime(scanDetail?.started_at)"></span> ·
                   Durata: <span x-text="formatDuration(scanDetail?.started_at, scanDetail?.finished_at)"></span> ·
                   Pagine acquisite: <strong x-text="scanDetail?.pages_scanned"></strong>
@@ -431,7 +434,11 @@
                 <div class="flex flex-wrap items-center gap-1.5 mt-2">
                   <span class="text-xs text-slate-500">Lingue analizzate:</span>
                   <template x-for="lang in (scanDetail?.languages_used || [])" :key="lang">
-                    <span class="px-2 py-0.5 rounded text-[11px] font-mono bg-slate-100 text-slate-700 border border-slate-200" x-text="lang"></span>
+                    <span
+                      class="px-2 py-0.5 rounded text-[11px] font-mono border"
+                      :class="lang === scanDetail?.site_static_language ? 'bg-sky-50 text-sky-800 border-sky-200 font-semibold' : 'bg-slate-100 text-slate-700 border-slate-200'"
+                      x-text="lang === scanDetail?.site_static_language ? lang + ' (Rif.)' : lang"
+                    ></span>
                   </template>
                 </div>
               </div>
@@ -461,7 +468,7 @@
           <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
             <div class="px-6 py-4 border-b border-slate-200">
               <h3 class="text-sm font-semibold text-slate-900">Pagine e Varianti Linguistiche Analizzate</h3>
-              <p class="text-xs text-slate-500">Seleziona una riga per aprire l'ispezione visuale, il diff euristico e l'analisi semantica Qwen LLM</p>
+              <p class="text-xs text-slate-500">Seleziona una riga per aprire l'ispezione visuale, il diff rispetto alla baseline statica e l'analisi semantica Qwen LLM</p>
             </div>
 
             <div class="overflow-x-auto">
@@ -469,7 +476,7 @@
                 <thead class="bg-slate-50 text-xs font-semibold uppercase tracking-wider text-slate-500">
                   <tr>
                     <th class="px-5 py-3 text-left">URL Pagina</th>
-                    <th class="px-5 py-3 text-left">Lingua</th>
+                    <th class="px-5 py-3 text-left">Lingua / Ruolo</th>
                     <th class="px-5 py-3 text-left">HTTP</th>
                     <th class="px-5 py-3 text-left">Diff % / pHash</th>
                     <th class="px-5 py-3 text-left">Verdetto LLM</th>
@@ -494,7 +501,15 @@
                     >
                       <td class="px-5 py-3.5 font-mono text-xs text-slate-800 max-w-md truncate" :title="row.page_url" x-text="row.page_url"></td>
                       <td class="px-5 py-3.5 whitespace-nowrap">
-                        <span class="px-2 py-0.5 rounded text-xs font-mono bg-slate-100 text-slate-800 border border-slate-200" x-text="row.language"></span>
+                        <div class="flex items-center gap-1.5">
+                          <span class="px-2 py-0.5 rounded text-xs font-mono bg-slate-100 text-slate-800 border border-slate-200" x-text="row.language"></span>
+                          <template x-if="row.language === scanDetail?.site_static_language">
+                            <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-sky-50 text-sky-700 border border-sky-200">Riferimento</span>
+                          </template>
+                          <template x-if="row.language !== scanDetail?.site_static_language">
+                            <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-800 border border-amber-200" x-text="'Random vs ' + (row.compared_baseline_language || scanDetail?.site_static_language)"></span>
+                          </template>
+                        </div>
                       </td>
                       <td class="px-5 py-3.5 whitespace-nowrap font-mono text-xs text-slate-600" x-text="row.http_status || '-'"></td>
                       <td class="px-5 py-3.5 whitespace-nowrap text-xs">
@@ -540,20 +555,26 @@
             <div class="bg-white rounded-xl border-2 border-sky-200 shadow-md p-6 space-y-6">
               <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 border-b border-slate-200 pb-4">
                 <div>
-                  <div class="flex items-center gap-2">
+                  <div class="flex flex-wrap items-center gap-2">
                     <span class="px-2.5 py-0.5 rounded text-xs font-mono font-semibold bg-slate-900 text-white" x-text="selectedPageResult.language"></span>
+                    <template x-if="selectedPageResult.language === scanDetail?.site_static_language">
+                      <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-sky-50 text-sky-700 border border-sky-200">Lingua Statica di Riferimento</span>
+                    </template>
+                    <template x-if="selectedPageResult.language !== scanDetail?.site_static_language">
+                      <span class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-50 text-amber-800 border border-amber-200" x-text="'Confronto vs Baseline Statica (' + scanDetail?.site_static_language + ')'"></span>
+                    </template>
                     <h3 class="text-base font-semibold text-slate-900 break-all" x-text="selectedPageResult.page_url"></h3>
                   </div>
                   <p class="text-xs text-slate-500 mt-1">
                     Diff testuale: <strong x-text="selectedPageResult.diff_ratio.toFixed(2) + '%'"></strong> ·
                     Distanza visiva pHash: <strong x-text="selectedPageResult.visual_diff_distance ?? 'N/D'"></strong> ·
-                    Baseline approvata da: <strong x-text="selectedPageResult.baseline_approved_by || 'N/D'"></strong>
+                    Baseline statica (<span class="font-mono" x-text="scanDetail?.site_static_language"></span>) approvata da: <strong x-text="selectedPageResult.baseline_approved_by || 'N/D'"></strong>
                   </p>
                 </div>
 
                 <div class="flex flex-wrap items-center gap-2">
                   <button
-                    x-show="canManage"
+                    x-show="canManage && selectedPageResult.language === scanDetail?.site_static_language"
                     @click="approveBaseline(selectedPageResult)"
                     :disabled="approvingBaseline"
                     class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm transition disabled:opacity-50"
@@ -568,6 +589,12 @@
                   </button>
                 </div>
               </div>
+
+              <template x-if="selectedPageResult.language !== scanDetail?.site_static_language">
+                <div class="rounded-lg border border-amber-200 bg-amber-50/70 px-4 py-2.5 text-xs text-amber-900">
+                  Le lingue aggiuntive randomiche non creano né sovrascrivono record di baseline: il confronto euristico e visivo avviene direttamente rispetto alla baseline statica di riferimento (<strong class="font-mono" x-text="scanDetail?.site_static_language"></strong>).
+                </div>
+              </template>
 
               <!-- Box Analisi Semantica Qwen LLM -->
               <div class="rounded-xl border border-slate-200 bg-slate-50 p-5">
@@ -612,11 +639,11 @@
 
               <!-- Confronto Visivo Side-by-Side -->
               <div>
-                <h4 class="text-sm font-semibold text-slate-900 mb-3">Confronto Visivo (Screenshot Attuale vs Baseline)</h4>
+                <h4 class="text-sm font-semibold text-slate-900 mb-3">Confronto Visivo (Screenshot Attuale vs Baseline Statica)</h4>
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div class="border border-slate-200 rounded-lg overflow-hidden bg-slate-100">
                     <div class="px-3 py-2 bg-slate-800 text-white text-xs font-semibold flex items-center justify-between">
-                      <span>Screenshot Attuale (Scansione)</span>
+                      <span x-text="'Screenshot Attuale (' + selectedPageResult.language + ')'"></span>
                       <a :href="'/api/v1/artifacts/' + selectedPageResult.id + '/screenshot?source=current'" target="_blank" class="text-sky-300 hover:underline">Apri Full-Size ↗</a>
                     </div>
                     <div class="max-h-96 overflow-y-auto p-2 flex justify-center">
@@ -630,7 +657,7 @@
 
                   <div class="border border-slate-200 rounded-lg overflow-hidden bg-slate-100">
                     <div class="px-3 py-2 bg-slate-700 text-white text-xs font-semibold flex items-center justify-between">
-                      <span>Screenshot Baseline Approvata</span>
+                      <span x-text="'Screenshot Baseline Statica (' + (selectedPageResult.compared_baseline_language || scanDetail?.site_static_language) + ')'"></span>
                       <a
                         x-show="selectedPageResult.has_baseline"
                         :href="'/api/v1/artifacts/' + selectedPageResult.id + '/screenshot?source=baseline'"
@@ -649,7 +676,7 @@
                         />
                       </template>
                       <template x-if="!selectedPageResult.has_baseline">
-                        <p class="text-xs text-slate-500">Baseline non ancora presente.</p>
+                        <p class="text-xs text-slate-500">Baseline statica non ancora presente.</p>
                       </template>
                     </div>
                   </div>
@@ -767,6 +794,52 @@
           </p>
         </div>
 
+        <!-- Configurazione Lingua Statica di Riferimento & Lingue Randomiche -->
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-1">
+          <div class="sm:col-span-2">
+            <label for="site_static_language" class="block text-xs font-semibold text-slate-700 mb-1">
+              Lingua-Stato Statica di Riferimento
+            </label>
+            <input
+              type="text"
+              x-model="localeSearch"
+              placeholder="Cerca lingua o codice (es. it-IT, Italia, en-US, fr-FR)..."
+              class="w-full rounded-t-lg border border-b-0 border-slate-300 bg-slate-50 px-3 py-1.5 text-xs focus:border-sky-500 focus:bg-white focus:outline-none"
+            />
+            <select
+              id="site_static_language"
+              required
+              x-model="siteForm.static_language"
+              class="w-full rounded-b-lg border border-slate-300 px-3 py-2 text-xs font-medium bg-white focus:border-sky-500 focus:outline-none"
+            >
+              <template x-for="loc in filteredLocales" :key="loc.code">
+                <option :value="loc.code" :selected="loc.code === siteForm.static_language" x-text="loc.label"></option>
+              </template>
+            </select>
+            <p class="mt-1 text-[11px] text-slate-400">
+              Unica lingua per cui viene creata e mantenuta la baseline di riferimento del sito.
+            </p>
+          </div>
+
+          <div>
+            <label for="site_random_languages_count" class="block text-xs font-semibold text-slate-700 mb-1">
+              N. Lingue Randomiche
+            </label>
+            <input
+              id="site_random_languages_count"
+              type="number"
+              min="0"
+              max="50"
+              required
+              x-model.number="siteForm.random_languages_count"
+              class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
+            />
+            <p class="mt-1 text-[11px] text-slate-400 leading-snug">
+              Estratte casualmente a ogni scansione dall'elenco completo (esclusa la lingua statica) e confrontate con la baseline della lingua statica senza creare nuove baseline.
+            </p>
+          </div>
+        </div>
+
         <div class="grid grid-cols-2 gap-4">
           <div>
             <label class="block text-xs font-semibold text-slate-700 mb-1">Frequenza Scansione (min)</label>
@@ -830,10 +903,10 @@
             />
             <div>
               <label for="site_eval_random_llm_chk" class="text-xs font-semibold text-slate-700 cursor-pointer">
-                Valuta con LLM le lingue extra (diverse da IT/EN) senza baseline
+                Valuta con Qwen LLM le differenze rilevate sulle lingue randomiche rispetto alla baseline statica
               </label>
               <p class="text-[11px] text-slate-500 leading-snug mt-0.5">
-                Se attivo, la prima rilevazione in una lingua randomica viene verificata da Qwen LLM contro il cloaking. Se disattivato, la pagina viene salvata direttamente come baseline valida dopo l'analisi del DOM.
+                Se attivo, quando una lingua randomica supera la soglia di diff o introduce domini esterni rispetto alla baseline statica, Qwen LLM verifica che non si tratti di cloaking o defacement.
               </p>
             </div>
           </div>
@@ -871,6 +944,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=2.0.1"></script>
+  <script src="/static/app.js?v=2.1.0"></script>
 </body>
 </html>

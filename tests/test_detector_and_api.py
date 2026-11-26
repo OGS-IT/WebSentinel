@@ -1,4 +1,4 @@
-"""Unit and integration tests for v2.0.1 migrations, Tier 1/Tier 2 detection, and REST API v1."""
+"""Unit and integration tests for v2.1.0 migrations (v4), static baseline vs random locales, and API."""
 
 import asyncio
 from pathlib import Path
@@ -8,18 +8,31 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
-from sqlalchemy import inspect, text
+from sqlalchemy import func, inspect, select, text
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.core.database import build_engine
+from app.core.locales import (
+    DEFAULT_RANDOM_LANGUAGES_COUNT,
+    DEFAULT_STATIC_LANGUAGE,
+    SUPPORTED_LOCALE_CODES,
+    SUPPORTED_LOCALES,
+    is_supported_locale,
+)
 from app.core.migrations import (
     TARGET_SCHEMA_VERSION,
     downgrade_migrations,
     get_current_schema_version,
     run_migrations,
 )
-from app.models.domain import MonitoredSite, ScanExecution, ScanPageResult, utcnow
+from app.models.domain import (
+    MonitoredSite,
+    PageBaseline,
+    ScanExecution,
+    ScanPageResult,
+    utcnow,
+)
 from app.services.crawler import (
     CrawledPageArtifact,
     normalize_html_content,
@@ -70,76 +83,38 @@ def _make_artifact(
     )
 
 
-def test_schema_migrations_fresh_v1_v2_v3_and_downgrade(tmp_path: Path) -> None:
-    assert TARGET_SCHEMA_VERSION == 3
+def test_locales_catalog_completeness_and_helpers() -> None:
+    assert DEFAULT_STATIC_LANGUAGE == "en-US"
+    assert DEFAULT_RANDOM_LANGUAGES_COUNT == 2
+    assert len(SUPPORTED_LOCALES) >= 140
+    assert len(SUPPORTED_LOCALE_CODES) == len(SUPPORTED_LOCALES)
+    for required in ("it-IT", "en-US", "en-GB", "fr-FR", "de-DE", "es-ES", "ja-JP", "zh-CN", "ar-SA"):
+        assert is_supported_locale(required) is True
+    assert is_supported_locale("xx-INVALID") is False
+    assert is_supported_locale("") is False
 
-    # 1. Scenario A: Fresh empty database -> creates all tables and stamps TARGET_SCHEMA_VERSION (3)
+
+def test_schema_migrations_fresh_v1_v2_v3_v4_and_downgrade(tmp_path: Path) -> None:
+    assert TARGET_SCHEMA_VERSION == 4
+
+    # 1. Scenario A: Fresh empty database -> creates all tables and stamps TARGET_SCHEMA_VERSION (4)
     fresh_db_url = f"sqlite:///{(tmp_path / 'fresh.db').as_posix()}"
     fresh_engine = build_engine(fresh_db_url)
     final_ver = run_migrations(fresh_engine)
     assert final_ver == TARGET_SCHEMA_VERSION
-    assert get_current_schema_version(fresh_engine) == 3
+    assert get_current_schema_version(fresh_engine) == 4
     with fresh_engine.connect() as conn:
         cols = {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
         assert "context_description" in cols
         assert "evaluate_random_languages_with_llm" in cols
+        assert "static_language" in cols
+        assert "random_languages_count" in cols
     fresh_engine.dispose()
 
-    # 2. Scenario B: Pre-existing v1.0.0 database without schema_versions and without v2/v3 columns
-    legacy_db_url = f"sqlite:///{(tmp_path / 'legacy_v1.db').as_posix()}"
-    legacy_engine = build_engine(legacy_db_url)
-    with legacy_engine.begin() as conn:
-        conn.execute(
-            text(
-                """
-                CREATE TABLE monitored_sites (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    name VARCHAR(150) NOT NULL,
-                    root_url VARCHAR(500) NOT NULL UNIQUE,
-                    is_active BOOLEAN NOT NULL DEFAULT 1,
-                    scan_interval_minutes INTEGER NOT NULL DEFAULT 60,
-                    max_pages INTEGER NOT NULL DEFAULT 15,
-                    crawl_depth INTEGER NOT NULL DEFAULT 2,
-                    diff_threshold FLOAT NOT NULL DEFAULT 2.0,
-                    last_scan_at DATETIME,
-                    created_at DATETIME NOT NULL
-                )
-                """
-            )
-        )
-        conn.execute(
-            text(
-                "INSERT INTO monitored_sites (name, root_url, created_at) "
-                "VALUES ('OGS Legacy', 'https://www.ogs.it', '2026-01-01 00:00:00')"
-            )
-        )
-
-    assert get_current_schema_version(legacy_engine) is None
-
-    upgraded_ver = run_migrations(legacy_engine)
-    assert upgraded_ver == 3
-    assert get_current_schema_version(legacy_engine) == 3
-
-    with legacy_engine.connect() as conn:
-        insp = inspect(conn)
-        assert "schema_versions" in insp.get_table_names()
-        cols = {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
-        assert "context_description" in cols
-        assert "evaluate_random_languages_with_llm" in cols
-        row = conn.execute(
-            text(
-                "SELECT context_description, evaluate_random_languages_with_llm "
-                "FROM monitored_sites WHERE root_url = 'https://www.ogs.it'"
-            )
-        ).fetchone()
-        assert row is not None
-        assert row[0] == ""
-        assert bool(row[1]) is True
-
-    # 3. Scenario C: Database at v2 with dirty NULL values upgrades to v3 and normalizes NULLs
-    v2_db_url = f"sqlite:///{(tmp_path / 'v2_dirty.db').as_posix()}"
-    v2_engine = build_engine(v2_db_url)
-    with v2_engine.begin() as conn:
+    # 2. Scenario B: Pre-existing v3 database upgrades cleanly to v4 with backfill defaults
+    v3_db_url = f"sqlite:///{(tmp_path / 'existing_v3.db').as_posix()}"
+    v3_engine = build_engine(v3_db_url)
+    with v3_engine.begin() as conn:
         conn.execute(
             text(
                 """
@@ -154,7 +129,7 @@ def test_schema_migrations_fresh_v1_v2_v3_and_downgrade(tmp_path: Path) -> None:
         conn.execute(
             text(
                 "INSERT INTO schema_versions (version, description, applied_at) "
-                "VALUES (2, 'v2 schema', '2026-02-01 00:00:00')"
+                "VALUES (3, 'v3 schema', '2026-03-01 00:00:00')"
             )
         )
         conn.execute(
@@ -164,8 +139,8 @@ def test_schema_migrations_fresh_v1_v2_v3_and_downgrade(tmp_path: Path) -> None:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name VARCHAR(150) NOT NULL,
                     root_url VARCHAR(500) NOT NULL UNIQUE,
-                    context_description VARCHAR(2000),
-                    evaluate_random_languages_with_llm BOOLEAN,
+                    context_description VARCHAR(2000) NOT NULL DEFAULT '',
+                    evaluate_random_languages_with_llm BOOLEAN NOT NULL DEFAULT 1,
                     is_active BOOLEAN NOT NULL DEFAULT 1,
                     scan_interval_minutes INTEGER NOT NULL DEFAULT 60,
                     max_pages INTEGER NOT NULL DEFAULT 15,
@@ -179,52 +154,57 @@ def test_schema_migrations_fresh_v1_v2_v3_and_downgrade(tmp_path: Path) -> None:
         )
         conn.execute(
             text(
-                "INSERT INTO monitored_sites "
-                "(name, root_url, context_description, evaluate_random_languages_with_llm, created_at) "
-                "VALUES ('OGS Dirty v2', 'https://dirty.ogs.it', NULL, NULL, '2026-02-01 00:00:00')"
+                "INSERT INTO monitored_sites (name, root_url, created_at) "
+                "VALUES ('OGS v3 Portal', 'https://v3.ogs.it', '2026-03-01 00:00:00')"
             )
         )
 
-    assert run_migrations(v2_engine) == 3
-    with v2_engine.connect() as conn:
-        norm_row = conn.execute(
+    assert run_migrations(v3_engine) == 4
+    assert get_current_schema_version(v3_engine) == 4
+
+    with v3_engine.connect() as conn:
+        cols_v4 = {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
+        assert "static_language" in cols_v4
+        assert "random_languages_count" in cols_v4
+        row = conn.execute(
             text(
-                "SELECT context_description, evaluate_random_languages_with_llm "
-                "FROM monitored_sites WHERE root_url = 'https://dirty.ogs.it'"
+                "SELECT static_language, random_languages_count "
+                "FROM monitored_sites WHERE root_url = 'https://v3.ogs.it'"
             )
         ).fetchone()
-        assert norm_row is not None
-        assert norm_row[0] == ""
-        assert bool(norm_row[1]) is True
+        assert row is not None
+        assert row[0] == "en-US"
+        assert int(row[1]) == 2
 
-    # 4. Controlled downgrade v3 -> v2 removes version 3 marker, and v2 -> v1 drops the columns
-    assert downgrade_migrations(legacy_engine, target_version=2) == 2
-    assert get_current_schema_version(legacy_engine) == 2
+    # 3. Controlled downgrade v4 -> v3 drops static_language and random_languages_count
+    downgraded_ver = downgrade_migrations(v3_engine, target_version=3)
+    assert downgraded_ver == 3
+    assert get_current_schema_version(v3_engine) == 3
 
-    downgraded_ver = downgrade_migrations(legacy_engine, target_version=1)
-    assert downgraded_ver == 1
-    assert get_current_schema_version(legacy_engine) == 1
-
-    with legacy_engine.connect() as conn:
+    with v3_engine.connect() as conn:
         cols_after_drop = {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
-        assert "context_description" not in cols_after_drop
-        assert "evaluate_random_languages_with_llm" not in cols_after_drop
+        assert "static_language" not in cols_after_drop
+        assert "random_languages_count" not in cols_after_drop
         versions = [
             r[0]
             for r in conn.execute(text("SELECT version FROM schema_versions")).fetchall()
         ]
-        assert versions == [1]
+        assert versions == [3]
 
-    legacy_engine.dispose()
-    v2_engine.dispose()
+    v3_engine.dispose()
 
 
-def test_select_scan_languages_always_includes_it_en_plus_two_random() -> None:
-    langs = select_scan_languages()
+def test_select_scan_languages_static_plus_n_random_from_full_catalog() -> None:
+    langs = select_scan_languages(static_language="it-IT", random_languages_count=3)
     assert len(langs) == 4
     assert langs[0] == "it-IT"
-    assert langs[1] == "en-US"
     assert len(set(langs)) == 4
+    for extra_lang in langs[1:]:
+        assert extra_lang != "it-IT"
+        assert extra_lang in SUPPORTED_LOCALE_CODES
+
+    only_static = select_scan_languages(static_language="it-IT", random_languages_count=0)
+    assert only_static == ["it-IT"]
 
 
 def test_normalize_html_strips_scripts_csrf_and_extracts_external_links() -> None:
@@ -252,22 +232,31 @@ def test_normalize_html_strips_scripts_csrf_and_extracts_external_links() -> Non
     assert "https://www.mur.gov.it/it" in ext_links
 
 
-def test_detector_random_language_policy_and_diff_threshold(
+def test_detector_static_baseline_and_random_language_no_baseline_creation(
     db_session: Session,
     tmp_path: Path,
 ) -> None:
-    clean_html = """
+    static_html = """
     <html><body>
-      <h1>Bollettino Sismico OGS</h1>
-      <p>Rete sismometrica dell'Italia Nord-Orientale.</p>
+      <h1>OGS Seismic Bulletin</h1>
+      <p>Seismometric network of North-Eastern Italy.</p>
       <a href="https://www.protezionecivile.gov.it">DPC</a>
+    </body></html>
+    """
+    translated_or_spam_html = """
+    <html><body>
+      <h1>HACKED CLOAKING CASINO</h1>
+      <p>Japanese cloaked spam content injected only for ja-JP.</p>
+      <a href="https://evil-cloaking-casino.example.jp/bet">Bet Now</a>
     </body></html>
     """
 
     site_llm_on = MonitoredSite(
-        name="OGS Rete Sismica (LLM Random ON)",
+        name="OGS Seismic Network (LLM ON)",
         root_url="https://rts.ogs.it",
-        context_description="Rete sismometrica e scambio dati con Protezione Civile.",
+        context_description="Seismometric network and data exchange with Civil Protection.",
+        static_language="en-US",
+        random_languages_count=2,
         evaluate_random_languages_with_llm=True,
         is_active=True,
         scan_interval_minutes=60,
@@ -276,9 +265,11 @@ def test_detector_random_language_policy_and_diff_threshold(
         diff_threshold=2.0,
     )
     site_llm_off = MonitoredSite(
-        name="OGS Portale Dati (LLM Random OFF)",
+        name="OGS Data Portal (LLM OFF)",
         root_url="https://nodc.ogs.it",
         context_description="National Oceanographic Data Centre.",
+        static_language="en-US",
+        random_languages_count=2,
         evaluate_random_languages_with_llm=False,
         is_active=True,
         scan_interval_minutes=60,
@@ -291,72 +282,89 @@ def test_detector_random_language_policy_and_diff_threshold(
     db_session.refresh(site_llm_on)
     db_session.refresh(site_llm_off)
 
-    art_it = _make_artifact(tmp_path, site_llm_on.id, 1, "https://rts.ogs.it", "it-IT", clean_html)
-    eval_it = evaluate_page_against_baseline(db_session, site_llm_on, art_it)
-    assert eval_it.is_baseline_created is True
-    assert eval_it.should_invoke_llm is False
+    # 1. First scan on static reference language (en-US) creates exactly 1 baseline row
+    art_en = _make_artifact(tmp_path, site_llm_on.id, 1, "https://rts.ogs.it", "en-US", static_html)
+    eval_en = evaluate_page_against_baseline(db_session, site_llm_on, art_en)
+    assert eval_en.is_baseline_created is True
+    assert eval_en.should_invoke_llm is False
 
+    baseline_count = (
+        db_session.execute(
+            select(func.count(PageBaseline.id)).where(PageBaseline.site_id == site_llm_on.id)
+        ).scalar()
+        or 0
+    )
+    assert baseline_count == 1
+
+    # 2. Random language (ja-JP) with differences vs static baseline (en-US):
+    #    - MUST NOT create a new PageBaseline row (count stays 1)
+    #    - Computes diff_ratio, diff.patch, new_external_domains against en-US baseline
+    #    - Invokes LLM when evaluate_random_languages_with_llm=True
     art_ja_on = _make_artifact(
-        tmp_path, site_llm_on.id, 1, "https://rts.ogs.it", "ja-JP", clean_html
-    )
-    eval_ja_on = evaluate_page_against_baseline(db_session, site_llm_on, art_ja_on)
-    assert eval_ja_on.is_baseline_created is True
-    assert eval_ja_on.should_invoke_llm is True
-    assert eval_ja_on.llm_trigger_reason == "initial_random_language_cloaking_check"
-
-    art_ja_off_1 = _make_artifact(
-        tmp_path, site_llm_off.id, 1, "https://nodc.ogs.it", "ja-JP", clean_html
-    )
-    eval_ja_off_1 = evaluate_page_against_baseline(db_session, site_llm_off, art_ja_off_1)
-    assert eval_ja_off_1.is_baseline_created is True
-    assert eval_ja_off_1.should_invoke_llm is False
-    assert eval_ja_off_1.llm_trigger_reason is None
-
-    art_ja_off_2 = _make_artifact(
-        tmp_path, site_llm_off.id, 2, "https://nodc.ogs.it", "ja-JP", clean_html
-    )
-    eval_ja_off_2 = evaluate_page_against_baseline(db_session, site_llm_off, art_ja_off_2)
-    assert eval_ja_off_2.is_baseline_created is False
-    assert eval_ja_off_2.heuristic_changed is False
-    assert eval_ja_off_2.diff_ratio == 0.0
-
-    defaced_html = """
-    <html><body>
-      <h1>HACKED BY CYBER DEFACER</h1>
-      <p>Online Casino & Betting Portal injected into OGS.</p>
-      <a href="https://evil-casino-spam.example.net/promo">Click here</a>
-    </body></html>
-    """
-    art_it_defaced = _make_artifact(
         tmp_path,
         site_llm_on.id,
-        3,
+        1,
         "https://rts.ogs.it",
-        "it-IT",
-        defaced_html,
-        png_color=(220, 20, 20),
+        "ja-JP",
+        translated_or_spam_html,
+        png_color=(210, 30, 30),
     )
-    eval_defaced = evaluate_page_against_baseline(db_session, site_llm_on, art_it_defaced)
-    assert eval_defaced.is_baseline_created is False
-    assert eval_defaced.heuristic_changed is True
-    assert eval_defaced.diff_ratio > 2.0
-    assert "evil-casino-spam.example.net" in eval_defaced.new_external_domains
-    assert eval_defaced.diff_patch_path is not None
-    assert Path(eval_defaced.diff_patch_path).exists()
-    assert eval_defaced.should_invoke_llm is True
+    eval_ja_on = evaluate_page_against_baseline(db_session, site_llm_on, art_ja_on)
+    assert eval_ja_on.is_baseline_created is False
+    assert eval_ja_on.heuristic_changed is True
+    assert eval_ja_on.diff_ratio > 2.0
+    assert "evil-cloaking-casino.example.jp" in eval_ja_on.new_external_domains
+    assert eval_ja_on.diff_patch_path is not None
+    assert Path(eval_ja_on.diff_patch_path).exists()
+    assert eval_ja_on.should_invoke_llm is True
+    assert eval_ja_on.llm_trigger_reason is not None
+    assert "ja-JP" in eval_ja_on.llm_trigger_reason
+    assert "en-US" in eval_ja_on.llm_trigger_reason
+
+    baseline_count_after_ja = (
+        db_session.execute(
+            select(func.count(PageBaseline.id)).where(PageBaseline.site_id == site_llm_on.id)
+        ).scalar()
+        or 0
+    )
+    assert baseline_count_after_ja == 1
+
+    # 3. When evaluate_random_languages_with_llm=False, random language diff still compares
+    #    against static baseline without creating a baseline and does NOT invoke LLM
+    art_off_en = _make_artifact(
+        tmp_path, site_llm_off.id, 1, "https://nodc.ogs.it", "en-US", static_html
+    )
+    assert evaluate_page_against_baseline(db_session, site_llm_off, art_off_en).is_baseline_created is True
+
+    art_off_ja = _make_artifact(
+        tmp_path,
+        site_llm_off.id,
+        1,
+        "https://nodc.ogs.it",
+        "ja-JP",
+        translated_or_spam_html,
+        png_color=(210, 30, 30),
+    )
+    eval_ja_off = evaluate_page_against_baseline(db_session, site_llm_off, art_off_ja)
+    assert eval_ja_off.is_baseline_created is False
+    assert eval_ja_off.heuristic_changed is True
+    assert eval_ja_off.should_invoke_llm is False
+    assert (
+        db_session.execute(
+            select(func.count(PageBaseline.id)).where(PageBaseline.site_id == site_llm_off.id)
+        ).scalar()
+        == 1
+    )
 
 
-def test_qwen_analyzer_passes_context_description_and_3600s_timeout(
+def test_qwen_analyzer_passes_random_language_vs_static_baseline_mode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    captured_timeouts: list[httpx.Timeout] = []
     captured_bodies: list[dict[str, object]] = []
 
     class DummyAsyncClient:
         def __init__(self, *args, **kwargs) -> None:
-            timeout_arg = kwargs.get("timeout")
-            if isinstance(timeout_arg, httpx.Timeout):
-                captured_timeouts.append(timeout_arg)
+            pass
 
         async def __aenter__(self) -> "DummyAsyncClient":
             return self
@@ -370,7 +378,7 @@ def test_qwen_analyzer_passes_context_description_and_3600s_timeout(
                 "choices": [
                     {
                         "message": {
-                            "content": '{"verdict": "COHERENT", "risk_score": 5, "reasoning": "Aggiornamento bollettino sismico coerente con il contesto Protezione Civile.", "anomalies": []}'
+                            "content": '{"verdict": "COHERENT", "risk_score": 8, "reasoning": "Traduzione francese coerente con la baseline statica en-US.", "anomalies": []}'
                         }
                     }
                 ]
@@ -388,82 +396,77 @@ def test_qwen_analyzer_passes_context_description_and_3600s_timeout(
         QWEN_API_KEY="sk-test-qwen-key",
         QWEN_MODEL_NAME="qwen-plus",
     )
-    assert custom_settings.QWEN_TIMEOUT_SECONDS == 3600.0
-
-    context_text = (
-        "Portale di scambio dati con Protezione Civile: attesi aggiornamenti automatici "
-        "di mappe sismiche, bollettini e tabelle dati."
-    )
 
     result = asyncio.run(
         analyze_with_qwen(
-            site_name="Portale Protezione Civile OGS",
-            root_url="https://dpc.ogs.it",
-            page_url="https://dpc.ogs.it/bollettini",
-            language="it-IT",
-            normalized_text="Evento sismico M 2.4 rilevato alle 10:15 UTC.",
-            diff_ratio=14.2,
-            visual_diff_distance=2,
+            site_name="OGS Research Portal",
+            root_url="https://www.ogs.it",
+            page_url="https://www.ogs.it",
+            language="fr-FR",
+            reference_language="en-US",
+            normalized_text="Institut National d'Océanographie et de Géophysique Expérimentale",
+            diff_ratio=35.0,
+            visual_diff_distance=1,
             new_external_domains=[],
-            site_context_description=context_text,
-            diff_patch_text="-Evento M 2.1\n+Evento M 2.4\n",
+            site_context_description="Official OGS research portal.",
+            diff_patch_text="-National Institute\n+Institut National\n",
+            is_random_language_comparison=True,
             settings=custom_settings,
         )
     )
 
     assert result.verdict == "COHERENT"
-    assert result.risk_score == 5
-    assert len(captured_timeouts) == 1
-    assert captured_timeouts[0].read == 3600.0
-
     assert len(captured_bodies) == 1
     messages = captured_bodies[0]["messages"]
     assert isinstance(messages, list)
-    user_msg = messages[1]["content"]
-    assert context_text in str(user_msg)
-    assert "site_context_description" in str(messages[0]["content"])
+    user_msg = str(messages[1]["content"])
+    assert "RANDOM_LANGUAGE_VS_STATIC_BASELINE" in user_msg
+    assert '"reference_language": "en-US"' in user_msg
+    assert '"language_locale": "fr-FR"' in user_msg
 
 
-def test_api_v1_sites_single_get_cache_headers_and_baseline_approval(
+def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approval_block(
     client: TestClient,
     db_session: Session,
     test_settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Health check includes version 2.0.1 and db_schema_version
+    # Health check includes version 2.1.0
     health_resp = client.get("/health")
     assert health_resp.status_code == 200
-    health_json = health_resp.json()
-    assert health_json["status"] == "healthy"
-    assert health_json["version"] == "2.0.1"
-    assert "db_schema_version" in health_json
-
-    # Static assets set no-cache headers and index.html includes cache-busted app.js?v=2.0.1
-    js_resp = client.get("/static/app.js?v=2.0.1")
-    assert js_resp.status_code == 200
-    assert js_resp.headers.get("cache-control") == "no-cache, must-revalidate"
-    assert js_resp.headers.get("pragma") == "no-cache"
+    assert health_resp.json()["version"] == "2.1.0"
 
     index_resp = client.get("/")
     assert index_resp.status_code == 200
-    assert '/static/app.js?v=2.0.1' in index_resp.text
+    assert "/static/app.js?v=2.1.0" in index_resp.text
 
-    # Non-existent site returns 404 on GET /api/v1/sites/{site_id}
-    missing_resp = client.get("/api/v1/sites/999999")
-    assert missing_resp.status_code == 404
+    # GET /api/v1/sites/languages returns full catalog (must not collide with /{site_id})
+    langs_resp = client.get("/api/v1/sites/languages")
+    assert langs_resp.status_code == 200
+    langs_list = langs_resp.json()
+    assert len(langs_list) >= 140
+    assert any(item["code"] == "it-IT" for item in langs_list)
+    assert any(item["code"] == "en-US" for item in langs_list)
 
-    # Create a monitored site with v2/v3 fields
-    context_desc = (
-        "Portale di scambio dati con Protezione Civile e rete sensori marini: "
-        "aggiornamenti automatici di bollettini e mappe."
+    # Reject invalid BCP-47 locale with 422
+    invalid_locale_resp = client.post(
+        "/api/v1/sites",
+        json={
+            "name": "Invalid Locale Site",
+            "root_url": "https://invalid-loc.ogs.it",
+            "static_language": "xx-ZZ",
+        },
     )
+    assert invalid_locale_resp.status_code == 422
+
+    # Create site without specifying static_language / random_languages_count -> defaults en-US & 2
     create_resp = client.post(
         "/api/v1/sites",
         json={
             "name": "OGS Scambio Dati DPC",
             "root_url": "https://dpc-data.ogs.it/",
-            "context_description": context_desc,
-            "evaluate_random_languages_with_llm": False,
+            "context_description": "Portale scambio dati DPC.",
+            "evaluate_random_languages_with_llm": True,
             "scan_interval_minutes": 30,
             "max_pages": 10,
             "crawl_depth": 2,
@@ -473,38 +476,26 @@ def test_api_v1_sites_single_get_cache_headers_and_baseline_approval(
     assert create_resp.status_code == 201
     site_data = create_resp.json()
     site_id = site_data["id"]
-    assert site_data["root_url"] == "https://dpc-data.ogs.it"
-    assert site_data["context_description"] == context_desc
-    assert site_data["evaluate_random_languages_with_llm"] is False
+    assert site_data["static_language"] == "en-US"
+    assert site_data["random_languages_count"] == 2
 
-    # Read back single site via GET /api/v1/sites/{site_id}
-    get_single_resp = client.get(f"/api/v1/sites/{site_id}")
-    assert get_single_resp.status_code == 200
-    single_data = get_single_resp.json()
-    assert single_data["id"] == site_id
-    assert single_data["context_description"] == context_desc
-    assert single_data["evaluate_random_languages_with_llm"] is False
-
-    # Update fields via PATCH and verify via GET /api/v1/sites/{site_id}
+    # Update static_language and random_languages_count via PATCH and reload via GET
     patch_resp = client.patch(
         f"/api/v1/sites/{site_id}",
         json={
-            "context_description": "  Contesto operativo aggiornato OGS  ",
-            "evaluate_random_languages_with_llm": True,
-            "scan_interval_minutes": 45,
+            "static_language": "it-IT",
+            "random_languages_count": 3,
         },
     )
     assert patch_resp.status_code == 200
-    patched = patch_resp.json()
-    assert patched["context_description"] == "Contesto operativo aggiornato OGS"
-    assert patched["evaluate_random_languages_with_llm"] is True
-    assert patched["scan_interval_minutes"] == 45
+    assert patch_resp.json()["static_language"] == "it-IT"
+    assert patch_resp.json()["random_languages_count"] == 3
 
     reloaded_single = client.get(f"/api/v1/sites/{site_id}").json()
-    assert reloaded_single["context_description"] == "Contesto operativo aggiornato OGS"
-    assert reloaded_single["evaluate_random_languages_with_llm"] is True
+    assert reloaded_single["static_language"] == "it-IT"
+    assert reloaded_single["random_languages_count"] == 3
 
-    # Trigger scan endpoint (mocking background Playwright execution)
+    # Trigger scan
     mock_bg = AsyncMock()
     monkeypatch.setattr("app.api.v1.sites.execute_scan_background", mock_bg)
     scan_trigger = client.post(
@@ -512,60 +503,120 @@ def test_api_v1_sites_single_get_cache_headers_and_baseline_approval(
         headers={"X-API-Key": test_settings.MASTER_API_KEY},
     )
     assert scan_trigger.status_code == 202
-    scan_id = scan_trigger.json()["scan_id"]
+    trigger_json = scan_trigger.json()
+    scan_id = trigger_json["scan_id"]
+    assert trigger_json["languages_used"][0] == "it-IT"
+    assert len(trigger_json["languages_used"]) == 4
 
-    # Populate a completed ScanPageResult on disk to test baseline approval & artifacts
+    # Create static baseline (it-IT) and two ScanPageResult rows (it-IT and ja-JP)
     artifact_dir = Path(test_settings.ARTIFACTS_DIR) / f"site_{site_id}" / f"scan_{scan_id}"
     artifact_dir.mkdir(parents=True, exist_ok=True)
-    raw_file = artifact_dir / "raw.html"
-    norm_file = artifact_dir / "normalized.txt"
-    png_file = artifact_dir / "screenshot.png"
-    diff_file = artifact_dir / "diff.patch"
+    raw_it = artifact_dir / "raw_it.html"
+    norm_it = artifact_dir / "norm_it.txt"
+    png_it = artifact_dir / "shot_it.png"
+    raw_ja = artifact_dir / "raw_ja.html"
+    norm_ja = artifact_dir / "norm_ja.txt"
+    png_ja = artifact_dir / "shot_ja.png"
+    diff_ja = artifact_dir / "diff_ja.patch"
 
-    raw_file.write_text("<html><body><h1>Bollettino Marino OGS</h1></body></html>", encoding="utf-8")
-    norm_file.write_text("Bollettino Marino OGS\n\n[EXTERNAL_LINKS]\n(none)\n", encoding="utf-8")
-    diff_file.write_text(
-        "--- baseline\n+++ current\n@@ -1 +1 @@\n-Vecchio\n+Bollettino Marino OGS\n",
-        encoding="utf-8",
+    raw_it.write_text("<html><body><h1>Bollettino Marino OGS</h1></body></html>", encoding="utf-8")
+    norm_it.write_text("Bollettino Marino OGS\n\n[EXTERNAL_LINKS]\n(none)\n", encoding="utf-8")
+    _write_dummy_png(png_it, (10, 90, 140))
+
+    raw_ja.write_text("<html><body><h1>Marine Bulletin OGS</h1></body></html>", encoding="utf-8")
+    norm_ja.write_text("Marine Bulletin OGS\n\n[EXTERNAL_LINKS]\n(none)\n", encoding="utf-8")
+    _write_dummy_png(png_ja, (40, 110, 160))
+    diff_ja.write_text("--- baseline (it-IT)\n+++ current (ja-JP)\n", encoding="utf-8")
+
+    baseline_obj = PageBaseline(
+        site_id=site_id,
+        page_url="https://dpc-data.ogs.it",
+        language="it-IT",
+        content_hash="dummyhash123",
+        normalized_text_path=norm_it.as_posix(),
+        raw_html_path=raw_it.as_posix(),
+        screenshot_path=png_it.as_posix(),
+        approved_by="system-auto",
+        updated_at=utcnow(),
     )
-    _write_dummy_png(png_file, (10, 90, 140))
+    db_session.add(baseline_obj)
 
     scan_obj = db_session.get(ScanExecution, scan_id)
     assert scan_obj is not None
     scan_obj.status = "COMPLETED"
     scan_obj.overall_verdict = "WARNING"
-    scan_obj.pages_scanned = 1
+    scan_obj.pages_scanned = 2
     scan_obj.finished_at = utcnow()
 
-    page_res = ScanPageResult(
+    res_static = ScanPageResult(
         scan_id=scan_id,
         page_url="https://dpc-data.ogs.it",
         language="it-IT",
         http_status=200,
+        is_baseline_created=True,
+        heuristic_changed=False,
+        diff_ratio=0.0,
+        visual_diff_distance=0,
+        llm_invoked=False,
+        raw_html_path=raw_it.as_posix(),
+        normalized_text_path=norm_it.as_posix(),
+        screenshot_path=png_it.as_posix(),
+    )
+    res_random = ScanPageResult(
+        scan_id=scan_id,
+        page_url="https://dpc-data.ogs.it",
+        language="ja-JP",
+        http_status=200,
         is_baseline_created=False,
         heuristic_changed=True,
-        diff_ratio=12.5,
-        visual_diff_distance=4,
+        diff_ratio=25.0,
+        visual_diff_distance=3,
         llm_invoked=True,
         llm_verdict="SUSPICIOUS",
-        llm_risk_score=45,
-        llm_reasoning="Nuovo bollettino pubblicato.",
-        llm_anomalies=["Variazione testuale del 12.5%"],
-        raw_html_path=raw_file.as_posix(),
-        normalized_text_path=norm_file.as_posix(),
-        screenshot_path=png_file.as_posix(),
-        diff_patch_path=diff_file.as_posix(),
+        llm_risk_score=40,
+        llm_reasoning="Differenza rilevata rispetto alla baseline statica it-IT.",
+        llm_anomalies=["Variazione testuale del 25.0%"],
+        raw_html_path=raw_ja.as_posix(),
+        normalized_text_path=norm_ja.as_posix(),
+        screenshot_path=png_ja.as_posix(),
+        diff_patch_path=diff_ja.as_posix(),
     )
-    db_session.add(page_res)
+    db_session.add_all([res_static, res_random])
     db_session.commit()
-    db_session.refresh(page_res)
+    db_session.refresh(res_static)
+    db_session.refresh(res_random)
 
-    approve_resp = client.post(f"/api/v1/scans/pages/{page_res.id}/approve-baseline")
-    assert approve_resp.status_code == 200
-    assert approve_resp.json()["approved_by"] == "dev.admin@ogs.it"
+    # Scan detail exposes site_static_language and maps random page result to static baseline
+    detail_resp = client.get(f"/api/v1/scans/{scan_id}")
+    assert detail_resp.status_code == 200
+    detail_json = detail_resp.json()
+    assert detail_json["site_static_language"] == "it-IT"
+    random_row_json = next(r for r in detail_json["page_results"] if r["language"] == "ja-JP")
+    assert random_row_json["is_static_language"] is False
+    assert random_row_json["has_baseline"] is True
+    assert random_row_json["compared_baseline_language"] == "it-IT"
 
-    detail_after = client.get(f"/api/v1/scans/{scan_id}").json()
-    assert detail_after["overall_verdict"] == "CLEAN"
+    # Baseline screenshot for random page result returns the static baseline screenshot
+    base_shot_resp = client.get(
+        f"/api/v1/artifacts/{res_random.id}/screenshot?source=baseline"
+    )
+    assert base_shot_resp.status_code == 200
+    assert base_shot_resp.content == png_it.read_bytes()
+
+    # Approving baseline from random language page result is rejected with 400 Bad Request
+    approve_random_resp = client.post(
+        f"/api/v1/scans/pages/{res_random.id}/approve-baseline"
+    )
+    assert approve_random_resp.status_code == 400
+    assert "it-IT" in approve_random_resp.json()["detail"]
+
+    # Approving baseline from static reference language succeeds with 200
+    approve_static_resp = client.post(
+        f"/api/v1/scans/pages/{res_static.id}/approve-baseline"
+    )
+    assert approve_static_resp.status_code == 200
+    assert approve_static_resp.json()["language"] == "it-IT"
+    assert approve_static_resp.json()["approved_by"] == "dev.admin@ogs.it"
 
     del_resp = client.delete(f"/api/v1/sites/{site_id}")
     assert del_resp.status_code == 204

@@ -1,4 +1,4 @@
-"""REST API v1 endpoints for MonitoredSite CRUD and immediate scan triggering."""
+"""REST API v1 endpoints for MonitoredSite CRUD, locale catalog, and immediate scan triggering."""
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response, status
 from sqlalchemy import desc, select
@@ -6,9 +6,15 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.locales import (
+    DEFAULT_RANDOM_LANGUAGES_COUNT,
+    DEFAULT_STATIC_LANGUAGE,
+    SUPPORTED_LOCALES,
+)
 from app.core.security import AuthenticatedUser, get_current_user, require_roles
 from app.models.domain import MonitoredSite, ScanExecution
 from app.schemas.site import (
+    LocaleOption,
     ScanTriggerResponse,
     SiteCreate,
     SiteResponse,
@@ -29,11 +35,20 @@ def _enrich_site_response(db: Session, site: MonitoredSite) -> SiteResponse:
         .limit(1)
     ).scalar_one_or_none()
 
+    static_lang = str(site.static_language or DEFAULT_STATIC_LANGUAGE).strip() or DEFAULT_STATIC_LANGUAGE
+    random_count = (
+        int(site.random_languages_count)
+        if site.random_languages_count is not None
+        else DEFAULT_RANDOM_LANGUAGES_COUNT
+    )
+
     return SiteResponse(
         id=site.id,
         name=site.name,
         root_url=site.root_url,
         context_description=str(site.context_description or ""),
+        static_language=static_lang,
+        random_languages_count=random_count,
         evaluate_random_languages_with_llm=bool(site.evaluate_random_languages_with_llm),
         is_active=bool(site.is_active),
         scan_interval_minutes=site.scan_interval_minutes,
@@ -47,6 +62,14 @@ def _enrich_site_response(db: Session, site: MonitoredSite) -> SiteResponse:
         last_overall_verdict=latest_scan.overall_verdict if latest_scan else None,
         last_pages_scanned=latest_scan.pages_scanned if latest_scan else None,
     )
+
+
+@router.get("/languages", response_model=list[LocaleOption])
+def list_supported_languages(
+    _: AuthenticatedUser = Depends(get_current_user),
+) -> list[LocaleOption]:
+    """Return the full catalog of supported BCP-47 language-region pairs."""
+    return [LocaleOption(**item) for item in SUPPORTED_LOCALES]
 
 
 @router.get("", response_model=list[SiteResponse])
@@ -88,6 +111,8 @@ def create_site(
         name=str(payload.name or "").strip(),
         root_url=payload.root_url,
         context_description=str(payload.context_description or "").strip(),
+        static_language=str(payload.static_language or DEFAULT_STATIC_LANGUAGE).strip(),
+        random_languages_count=int(payload.random_languages_count),
         evaluate_random_languages_with_llm=bool(payload.evaluate_random_languages_with_llm),
         is_active=bool(payload.is_active),
         scan_interval_minutes=payload.scan_interval_minutes,
@@ -129,10 +154,14 @@ def update_site(
 
     update_data = payload.model_dump(exclude_unset=True)
     for field_name, value in update_data.items():
-        if field_name in {"name", "context_description"}:
+        if field_name in {"name", "context_description", "static_language"}:
             if value is None:
                 continue
             value = str(value).strip()
+        elif field_name == "random_languages_count":
+            if value is None:
+                continue
+            value = int(value)
         elif field_name == "evaluate_random_languages_with_llm":
             if value is None:
                 continue

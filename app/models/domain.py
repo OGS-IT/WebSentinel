@@ -60,6 +60,12 @@ class MonitoredSite(Base):
     context_description: Mapped[str] = mapped_column(
         String(2000), nullable=False, default=""
     )
+    static_language: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="en-US"
+    )
+    random_languages_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=2
+    )
     evaluate_random_languages_with_llm: Mapped[bool] = mapped_column(
         Boolean, default=True, nullable=False
     )

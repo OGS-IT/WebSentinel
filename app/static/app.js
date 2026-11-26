@@ -1,5 +1,5 @@
 /**
- * OGS Web Integrity Sentinel (v2.0.1) - Alpine.js SPA Controller
+ * OGS Web Integrity Sentinel (v2.1.0) - Alpine.js SPA Controller
  * Consumes exclusively /api/v1/* endpoints.
  */
 function sentinelApp() {
@@ -11,6 +11,12 @@ function sentinelApp() {
     sites: [],
     selectedSite: null,
     triggeringSiteId: null,
+
+    availableLocales: [
+      { code: "en-US", label: "Inglese (Stati Uniti) — en-US" },
+      { code: "it-IT", label: "Italiano (Italia) — it-IT" },
+    ],
+    localeSearch: "",
 
     scanHistory: {
       site_id: null,
@@ -39,6 +45,8 @@ function sentinelApp() {
       name: "",
       root_url: "",
       context_description: "",
+      static_language: "en-US",
+      random_languages_count: 2,
       evaluate_random_languages_with_llm: true,
       is_active: true,
       scan_interval_minutes: 60,
@@ -77,10 +85,25 @@ function sentinelApp() {
       return timestamps.length > 0 ? this.formatDateTime(timestamps[0]) : "Nessuna scansione";
     },
 
+    get filteredLocales() {
+      const query = String(this.localeSearch || "").trim().toLowerCase();
+      const selectedCode = String(this.siteForm.static_language || "en-US").trim();
+      const list = Array.isArray(this.availableLocales) ? this.availableLocales : [];
+      if (!query) {
+        return list;
+      }
+      return list.filter(
+        (item) =>
+          item.code === selectedCode ||
+          item.code.toLowerCase().includes(query) ||
+          item.label.toLowerCase().includes(query)
+      );
+    },
+
     async init() {
       await this.fetchCurrentUser();
       if (this.user) {
-        await this.loadSites();
+        await Promise.all([this.loadLocales(), this.loadSites()]);
       }
     },
 
@@ -167,6 +190,17 @@ function sentinelApp() {
       await this.loadSites();
     },
 
+    async loadLocales() {
+      try {
+        const locales = await this.apiFetch("/api/v1/sites/languages");
+        if (Array.isArray(locales) && locales.length > 0) {
+          this.availableLocales = locales;
+        }
+      } catch (err) {
+        console.warn("Impossibile caricare il catalogo completo delle lingue:", err);
+      }
+    },
+
     async loadSites() {
       try {
         this.sites = await this.apiFetch("/api/v1/sites");
@@ -176,6 +210,11 @@ function sentinelApp() {
     },
 
     async openSiteModal(site) {
+      this.localeSearch = "";
+      if (!this.availableLocales || this.availableLocales.length <= 2) {
+        await this.loadLocales();
+      }
+
       if (site) {
         const targetId = site.id;
         this.editingSiteId = targetId;
@@ -183,6 +222,11 @@ function sentinelApp() {
           name: site.name ?? "",
           root_url: site.root_url ?? "",
           context_description: site.context_description ?? "",
+          static_language: site.static_language || "en-US",
+          random_languages_count:
+            site.random_languages_count !== undefined && site.random_languages_count !== null
+              ? Number(site.random_languages_count)
+              : 2,
           evaluate_random_languages_with_llm:
             site.evaluate_random_languages_with_llm !== undefined &&
             site.evaluate_random_languages_with_llm !== null
@@ -207,6 +251,12 @@ function sentinelApp() {
               name: freshSite.name ?? "",
               root_url: freshSite.root_url ?? "",
               context_description: freshSite.context_description ?? "",
+              static_language: freshSite.static_language || "en-US",
+              random_languages_count:
+                freshSite.random_languages_count !== undefined &&
+                freshSite.random_languages_count !== null
+                  ? Number(freshSite.random_languages_count)
+                  : 2,
               evaluate_random_languages_with_llm: Boolean(
                 freshSite.evaluate_random_languages_with_llm
               ),
@@ -233,6 +283,8 @@ function sentinelApp() {
           name: "",
           root_url: "",
           context_description: "",
+          static_language: "en-US",
+          random_languages_count: 2,
           evaluate_random_languages_with_llm: true,
           is_active: true,
           scan_interval_minutes: 60,
@@ -250,6 +302,8 @@ function sentinelApp() {
         name: String(this.siteForm.name || "").trim(),
         root_url: String(this.siteForm.root_url || "").trim(),
         context_description: String(this.siteForm.context_description ?? "").trim(),
+        static_language: String(this.siteForm.static_language || "en-US").trim(),
+        random_languages_count: Number(this.siteForm.random_languages_count ?? 2),
         evaluate_random_languages_with_llm: Boolean(
           this.siteForm.evaluate_random_languages_with_llm
         ),

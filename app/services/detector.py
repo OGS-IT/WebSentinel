@@ -12,15 +12,16 @@ from PIL import Image
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.locales import DEFAULT_STATIC_LANGUAGE
 from app.models.domain import MonitoredSite, PageBaseline, utcnow
-from app.services.crawler import MANDATORY_LANGUAGES, CrawledPageArtifact
+from app.services.crawler import CrawledPageArtifact
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass
 class HeuristicEvaluation:
-    """Outcome of Tier 1 comparison between a captured page and its stored baseline."""
+    """Outcome of Tier 1 comparison between a captured page and its static reference baseline."""
 
     is_baseline_created: bool = False
     heuristic_changed: bool = False
@@ -80,53 +81,140 @@ def evaluate_page_against_baseline(
     site: MonitoredSite,
     artifact: CrawledPageArtifact,
 ) -> HeuristicEvaluation:
-    """Compare a crawled page artifact against PageBaseline or create initial baseline."""
+    """Compare a crawled page artifact against the site's static-language PageBaseline."""
+    reference_language = (
+        (site.static_language or DEFAULT_STATIC_LANGUAGE).strip() or DEFAULT_STATIC_LANGUAGE
+    )
+    is_static_language = artifact.language == reference_language
     current_hash = compute_sha256(artifact.normalized_text)
 
     baseline = db.execute(
         select(PageBaseline).where(
             PageBaseline.site_id == site.id,
             PageBaseline.page_url == artifact.page_url,
-            PageBaseline.language == artifact.language,
+            PageBaseline.language == reference_language,
         )
     ).scalar_one_or_none()
 
-    # Case 1: No baseline yet -> create initial baseline automatically
-    if baseline is None:
-        new_baseline = PageBaseline(
-            site_id=site.id,
-            page_url=artifact.page_url,
-            language=artifact.language,
-            content_hash=current_hash,
-            normalized_text_path=artifact.normalized_text_path,
-            raw_html_path=artifact.raw_html_path,
-            screenshot_path=artifact.screenshot_path,
-            approved_by="system-auto",
-            updated_at=utcnow(),
-        )
-        db.add(new_baseline)
-        db.commit()
+    # Case A: Static reference language
+    if is_static_language:
+        if baseline is None:
+            new_baseline = PageBaseline(
+                site_id=site.id,
+                page_url=artifact.page_url,
+                language=reference_language,
+                content_hash=current_hash,
+                normalized_text_path=artifact.normalized_text_path,
+                raw_html_path=artifact.raw_html_path,
+                screenshot_path=artifact.screenshot_path,
+                approved_by="system-auto",
+                updated_at=utcnow(),
+            )
+            db.add(new_baseline)
+            db.commit()
 
-        # For extra (randomly sampled) languages without baseline, check site policy:
-        # - evaluate_random_languages_with_llm == True  -> invoke Qwen LLM against cloaking
-        # - evaluate_random_languages_with_llm == False -> accept DOM-normalized page as valid baseline
-        is_random_lang = artifact.language not in MANDATORY_LANGUAGES
-        should_invoke = bool(is_random_lang and site.evaluate_random_languages_with_llm)
+            return HeuristicEvaluation(
+                is_baseline_created=True,
+                heuristic_changed=False,
+                diff_ratio=0.0,
+                visual_diff_distance=0,
+                diff_patch_path=None,
+                diff_patch_text=None,
+                new_external_domains=[],
+                should_invoke_llm=False,
+                llm_trigger_reason=None,
+            )
+
+        baseline_text = ""
+        baseline_text_file = Path(baseline.normalized_text_path)
+        if baseline_text_file.exists():
+            baseline_text = baseline_text_file.read_text(encoding="utf-8")
+
+        visual_distance = compute_visual_phash_distance(
+            baseline.screenshot_path, artifact.screenshot_path
+        )
+
+        if current_hash == baseline.content_hash:
+            return HeuristicEvaluation(
+                is_baseline_created=False,
+                heuristic_changed=False,
+                diff_ratio=0.0,
+                visual_diff_distance=visual_distance,
+                diff_patch_path=None,
+                diff_patch_text=None,
+                new_external_domains=[],
+                should_invoke_llm=False,
+                llm_trigger_reason=None,
+            )
+
+        baseline_lines = baseline_text.splitlines()
+        current_lines = artifact.normalized_text.splitlines()
+
+        matcher = difflib.SequenceMatcher(None, baseline_lines, current_lines)
+        similarity = matcher.ratio()
+        diff_ratio = round((1.0 - similarity) * 100.0, 4)
+
+        diff_lines = list(
+            difflib.unified_diff(
+                baseline_lines,
+                current_lines,
+                fromfile=f"baseline ({baseline.language})",
+                tofile=f"current ({artifact.language})",
+                lineterm="",
+            )
+        )
+        diff_patch_text = "\n".join(diff_lines) + ("\n" if diff_lines else "")
+
+        artifact_dir = Path(artifact.normalized_text_path).parent
+        diff_patch_file = artifact_dir / "diff.patch"
+        diff_patch_file.write_text(diff_patch_text, encoding="utf-8")
+        diff_patch_posix = diff_patch_file.as_posix()
+
+        baseline_domains = extract_external_domains_from_normalized(baseline_text)
+        current_domains = extract_external_domains_from_normalized(artifact.normalized_text)
+        new_external_domains = sorted(current_domains - baseline_domains)
+
+        threshold_exceeded = diff_ratio >= site.diff_threshold
+        has_new_external_domains = len(new_external_domains) > 0
+        heuristic_changed = threshold_exceeded or has_new_external_domains
+
+        reasons: list[str] = []
+        if threshold_exceeded:
+            reasons.append(
+                f"diff_ratio ({diff_ratio:.2f}%) >= threshold ({site.diff_threshold:.2f}%)"
+            )
+        if has_new_external_domains:
+            reasons.append(f"new_external_domains={new_external_domains}")
+
         return HeuristicEvaluation(
-            is_baseline_created=True,
+            is_baseline_created=False,
+            heuristic_changed=heuristic_changed,
+            diff_ratio=diff_ratio,
+            visual_diff_distance=visual_distance,
+            diff_patch_path=diff_patch_posix,
+            diff_patch_text=diff_patch_text,
+            new_external_domains=new_external_domains,
+            should_invoke_llm=heuristic_changed,
+            llm_trigger_reason="; ".join(reasons) if reasons else None,
+        )
+
+    # Case B: Additional randomly sampled language (NEVER creates a PageBaseline row)
+    if baseline is None:
+        should_invoke = bool(site.evaluate_random_languages_with_llm)
+        return HeuristicEvaluation(
+            is_baseline_created=False,
             heuristic_changed=False,
             diff_ratio=0.0,
-            visual_diff_distance=0,
+            visual_diff_distance=None,
             diff_patch_path=None,
             diff_patch_text=None,
             new_external_domains=[],
             should_invoke_llm=should_invoke,
-            llm_trigger_reason="initial_random_language_cloaking_check"
+            llm_trigger_reason="random_language_without_static_baseline"
             if should_invoke
             else None,
         )
 
-    # Case 2: Baseline exists -> compare SHA-256, SequenceMatcher diff, external domains, pHash
     baseline_text = ""
     baseline_text_file = Path(baseline.normalized_text_path)
     if baseline_text_file.exists():
@@ -160,7 +248,7 @@ def evaluate_page_against_baseline(
         difflib.unified_diff(
             baseline_lines,
             current_lines,
-            fromfile=f"baseline ({baseline.language})",
+            fromfile=f"baseline ({reference_language})",
             tofile=f"current ({artifact.language})",
             lineterm="",
         )
@@ -180,13 +268,19 @@ def evaluate_page_against_baseline(
     has_new_external_domains = len(new_external_domains) > 0
     heuristic_changed = threshold_exceeded or has_new_external_domains
 
-    reasons: list[str] = []
-    if threshold_exceeded:
-        reasons.append(
-            f"diff_ratio ({diff_ratio:.2f}%) >= threshold ({site.diff_threshold:.2f}%)"
-        )
-    if has_new_external_domains:
-        reasons.append(f"new_external_domains={new_external_domains}")
+    should_invoke = bool(heuristic_changed and site.evaluate_random_languages_with_llm)
+    llm_reason: str | None = None
+    if should_invoke:
+        detail_parts: list[str] = [
+            f"random_language ({artifact.language}) vs static_baseline ({reference_language})"
+        ]
+        if threshold_exceeded:
+            detail_parts.append(
+                f"diff_ratio ({diff_ratio:.2f}%) >= threshold ({site.diff_threshold:.2f}%)"
+            )
+        if has_new_external_domains:
+            detail_parts.append(f"new_external_domains={new_external_domains}")
+        llm_reason = "; ".join(detail_parts)
 
     return HeuristicEvaluation(
         is_baseline_created=False,
@@ -196,6 +290,6 @@ def evaluate_page_against_baseline(
         diff_patch_path=diff_patch_posix,
         diff_patch_text=diff_patch_text,
         new_external_domains=new_external_domains,
-        should_invoke_llm=heuristic_changed,
-        llm_trigger_reason="; ".join(reasons) if reasons else None,
+        should_invoke_llm=should_invoke,
+        llm_trigger_reason=llm_reason,
     )

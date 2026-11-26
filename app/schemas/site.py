@@ -1,8 +1,21 @@
-"""Pydantic schemas for MonitoredSite CRUD and scan trigger operations."""
+"""Pydantic schemas for MonitoredSite CRUD, locale options, and scan trigger operations."""
 
 from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.core.locales import (
+    DEFAULT_RANDOM_LANGUAGES_COUNT,
+    DEFAULT_STATIC_LANGUAGE,
+    is_supported_locale,
+)
+
+
+class LocaleOption(BaseModel):
+    """Supported BCP-47 language-region option for site static reference language."""
+
+    code: str
+    label: str
 
 
 class SiteBase(BaseModel):
@@ -11,6 +24,12 @@ class SiteBase(BaseModel):
     name: str = Field(..., min_length=2, max_length=150)
     root_url: str = Field(..., min_length=8, max_length=500)
     context_description: str = Field(default="", max_length=2000)
+    static_language: str = Field(
+        default=DEFAULT_STATIC_LANGUAGE, min_length=2, max_length=16
+    )
+    random_languages_count: int = Field(
+        default=DEFAULT_RANDOM_LANGUAGES_COUNT, ge=0, le=50
+    )
     evaluate_random_languages_with_llm: bool = Field(default=True)
     is_active: bool = Field(default=True)
     scan_interval_minutes: int = Field(default=60, ge=5, le=10080)
@@ -26,6 +45,14 @@ class SiteBase(BaseModel):
             raise ValueError("root_url must start with http:// or https://")
         return cleaned
 
+    @field_validator("static_language")
+    @classmethod
+    def validate_static_language(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not is_supported_locale(cleaned):
+            raise ValueError(f"Unsupported BCP-47 locale code: '{value}'")
+        return cleaned
+
 
 class SiteCreate(SiteBase):
     """Payload to register a new institutional site."""
@@ -37,6 +64,8 @@ class SiteUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=150)
     root_url: str | None = Field(default=None, min_length=8, max_length=500)
     context_description: str | None = Field(default=None, max_length=2000)
+    static_language: str | None = Field(default=None, min_length=2, max_length=16)
+    random_languages_count: int | None = Field(default=None, ge=0, le=50)
     evaluate_random_languages_with_llm: bool | None = None
     is_active: bool | None = None
     scan_interval_minutes: int | None = Field(default=None, ge=5, le=10080)
@@ -52,6 +81,16 @@ class SiteUpdate(BaseModel):
         cleaned = value.strip().rstrip("/")
         if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
             raise ValueError("root_url must start with http:// or https://")
+        return cleaned
+
+    @field_validator("static_language")
+    @classmethod
+    def validate_optional_static_language(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not is_supported_locale(cleaned):
+            raise ValueError(f"Unsupported BCP-47 locale code: '{value}'")
         return cleaned
 
 

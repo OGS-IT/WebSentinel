@@ -1,37 +1,28 @@
-# OGS Web Integrity Sentinel (v2.0.1)
+# OGS Web Integrity Sentinel (v2.1.0)
 
 Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale multi-lingua e verifica semantica contestuale tramite LLM per i portali web e le piattaforme operative dell'**OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)**.
 
 ---
 
-## Novità delle Versioni 2.0.0 / 2.0.1 (Schema DB v3)
+## Novità della Versione 2.1.0 (Schema DB v4)
 
-1. **Versioning Schema Database e Migrazioni Incrementali (`app/core/migrations.py` — `TARGET_SCHEMA_VERSION = 3`)**
-   - Tracciamento deterministico nella tabella `schema_versions` compatibile con **MySQL 8 / MariaDB 13 (`mysql+pymysql`)** e **SQLite**.
-   - Gestione automatica all'avvio (`init_db()` -> `run_migrations()`) per installazioni nuove, database legacy `v1.0.0`, database `v2.0.0` (upgrade `v2 -> v3` con verifica idempotente colonne, normalizzazione valori `NULL` su `context_description` e `evaluate_random_languages_with_llm`, e riallineamento definizioni colonne su MySQL/MariaDB).
-   - CLI integrata per ispezione e rollback controllati:
-     ```bash
-     python -m app.core.migrations status
-     python -m app.core.migrations upgrade
-     python -m app.core.migrations downgrade --target-version 2
-     ```
-   - Endpoint `GET /health` arricchito con `"version": "2.0.1"` e `"db_schema_version": 3`.
+1. **Catalogo Completo Coppie Lingua-Stato BCP-47 (`app/core/locales.py`)**
+   - Oltre 160 coppie lingua-stato internazionali standard CLDR (`ll-CC`, es. `en-US`, `it-IT`, `fr-FR`, `de-DE`, `es-ES`, `ja-JP`, `zh-CN`, `ar-SA`, ecc.) riconosciute nativamente da Chromium/Playwright.
+   - Nuovo endpoint REST autenticato `GET /api/v1/sites/languages` per popolare dinamicamente i selettori della console web.
 
-2. **Descrizione del Contesto Operativo del Sito (`context_description`)**
-   - Ogni sito monitorato dispone di una descrizione operativa (fino a 2000 caratteri) inviata a **Qwen LLM** per distinguere aggiornamenti legittimi specifici del portale (es. flussi di scambio dati con Protezione Civile, bollettini sismologici/oceanografici, mappe e serie temporali di sensori) da compromissioni o defacement.
+2. **Modello a Lingua Statica di Riferimento + Lingue Randomiche (`static_language` e `random_languages_count`)**
+   - Ogni sito monitorato definisce:
+     - **`static_language`** (default `en-US`): unica lingua-stato per cui viene acquisita, mantenuta e approvata la `PageBaseline` di riferimento del portale.
+     - **`random_languages_count`** (default `2`, range `0..50`): numero di lingue-stato aggiuntive estratte casualmente a ogni scansione dall'intero catalogo BCP-47 (escludendo la lingua statica).
+   - **Nessuna baseline per le lingue randomiche**: le catture effettuate nelle lingue randomiche non generano mai record nella tabella `page_baselines`, ma vengono confrontate direttamente (diff testuale `SequenceMatcher`, `diff.patch`, nuovi domini esterni e distanza visiva `pHash`) rispetto alla baseline della lingua statica di riferimento.
+   - Quando una lingua randomica presenta variazioni oltre soglia o nuovi domini esterni rispetto alla baseline statica e `evaluate_random_languages_with_llm=True`, **Qwen LLM** analizza il confronto in modalità `RANDOM_LANGUAGE_VS_STATIC_BASELINE` per distinguere traduzioni legittime da *language-based cloaking* o defacement.
 
-3. **Policy Configurabile per Lingue Extra Senza Baseline (`evaluate_random_languages_with_llm`)**
-   - Per le 2 lingue estratte casualmente (diverse da `it-IT` ed `en-US`) alla prima rilevazione:
-     - Se `evaluate_random_languages_with_llm=True` (default): salva la baseline iniziale e invoca Qwen LLM per verificare l'assenza di *language-based cloaking*.
-     - Se `evaluate_random_languages_with_llm=False`: acquisisce la pagina normalizzata dal DOM direttamente come baseline iniziale valida senza invocare l'LLM; le scansioni successive useranno il normale diff euristico.
+3. **Migrazione Incrementale Database (`v3 -> v4`)**
+   - Revisione schema `TARGET_SCHEMA_VERSION = 4` in `app/core/migrations.py` con aggiunta idempotente di `static_language` (`VARCHAR(16) NOT NULL DEFAULT 'en-US'`) e `random_languages_count` (`INT NOT NULL DEFAULT 2`) su `monitored_sites`, backfill difensivo delle righe esistenti e supporto completo al rollback `v4 -> v3`.
 
-4. **Coerenza Lettura/Scrittura API & Sincronizzazione Modale UI (`v2.0.1`)**
-   - Nuovo endpoint `GET /api/v1/sites/{site_id}` per recuperare lo stato aggiornato del singolo sito dal database.
-   - Modale di modifica sito sincronizzata via `Object.assign(this.siteForm, ...)` con riallineamento live da `GET /api/v1/sites/{site_id}` e payload booleano esplicito.
-   - Middleware HTTP anti-cache (`/static/*` con `Cache-Control: no-cache, must-revalidate`, `Pragma: no-cache`) e script versionato `/static/app.js?v=2.0.1`.
-
-5. **Timeout Chiamata LLM Configurabile fino a 1 Ora (`QWEN_TIMEOUT_SECONDS=3600`)**
-   - Supporto nativo per modelli Qwen ad alto tempo di ragionamento tramite `httpx.Timeout` configurabile via `.env` (default `3600` secondi).
+4. **Console Web Aggiornata (`v2.1.0`)**
+   - Modale sito con filtro rapido e menu a tendina per la **Lingua-Stato Statica di Riferimento** (default `en-US`) e selettore numerico per il **Numero di Lingue Randomiche** (default `2`).
+   - Vista dettaglio scansione con badge distintivi per lingua di riferimento e lingue randomiche, confronto visivo side-by-side rispetto allo screenshot della baseline statica e abilitazione del pulsante **"Approva come Nuova Baseline"** esclusivamente sulla lingua statica del sito.
 
 ---
 
@@ -46,67 +37,3 @@ CREATE DATABASE IF NOT EXISTS ogs_web_sentinel
 CREATE USER IF NOT EXISTS 'ogs_sentinel'@'127.0.0.1' IDENTIFIED BY 'ogs_dev_password';
 GRANT ALL PRIVILEGES ON ogs_web_sentinel.* TO 'ogs_sentinel'@'127.0.0.1';
 FLUSH PRIVILEGES;
-```
-
-### Installazione Dipendenze e Avvio
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install --upgrade pip
-pip install -r requirements.txt
-playwright install chromium
-Copy-Item .env.example .env
-
-# Verifica stato migrazioni DB
-python -m app.core.migrations status
-
-# Avvio server di sviluppo
-uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
-```
-
-### Esecuzione dei Test (`pytest`)
-```powershell
-pytest -v
-```
-
----
-
-## 2. Utilizzo Programmatico REST API (`X-API-Key`)
-
-### Registrare o leggere un portale con contesto operativo e policy lingue extra
-```bash
-curl -X POST "https://sentinel.ogs.it/api/v1/sites" \
-  -H "Content-Type: application/json" \
-  -H "X-API-Key: $MASTER_API_KEY" \
-  -d '{
-    "name": "Portale Scambio Dati Protezione Civile OGS",
-    "root_url": "https://dpc.ogs.it",
-    "context_description": "Portale di scambio dati con Protezione Civile ed enti esterni: sono attesi aggiornamenti automatici di mappe, bollettini e tabelle dati.",
-    "evaluate_random_languages_with_llm": false,
-    "is_active": true,
-    "scan_interval_minutes": 60,
-    "max_pages": 15,
-    "crawl_depth": 2,
-    "diff_threshold": 2.0
-  }'
-
-curl -X GET "https://sentinel.ogs.it/api/v1/sites/1" \
-  -H "X-API-Key: $MASTER_API_KEY"
-```
-
----
-
-## 3. Aggiornamento in Produzione (Linux CloudPanel + `mysql02.core02.ogs.it`)
-
-1. Estrarre `ogs-web-sentinel-v2.0.1-delta.zip` nella root del progetto (`/home/ogs-sentinel/htdocs/sentinel.ogs.it/`).
-2. Verificare la migrazione schema:
-   ```bash
-   cd /home/ogs-sentinel/htdocs/sentinel.ogs.it
-   source .venv/bin/activate
-   python -m app.core.migrations status
-   ```
-3. Riavviare il servizio `systemd` (eseguirà automaticamente `run_migrations()` fino a `v3` allo startup):
-   ```bash
-   sudo systemctl restart ogs-sentinel.service
-   curl -s http://127.0.0.1:8000/health
-   ```

@@ -15,7 +15,7 @@ from app.models.domain import SchemaVersion, utcnow
 
 logger = logging.getLogger(__name__)
 
-TARGET_SCHEMA_VERSION: int = 3
+TARGET_SCHEMA_VERSION: int = 4
 BASELINE_V1_DESCRIPTION: str = "Baseline v1.0.0 schema"
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -102,7 +102,6 @@ def modify_column(
         logger.info("Executed DDL: %s", ddl)
         return True
 
-    # SQLite fallback: rebuild table preserving existing rows if definition changed
     col_def = sqlite_definition or mysql_definition
     inspector = inspect(conn)
     existing_cols = inspector.get_columns(table_name)
@@ -251,6 +250,56 @@ def _downgrade_v3_to_v2(conn: Connection, inspector: Inspector) -> None:
         conn.execute(text("DELETE FROM schema_versions WHERE version = :ver"), {"ver": 3})
 
 
+def _upgrade_v3_to_v4(conn: Connection, inspector: Inspector) -> None:
+    """Add static_language and random_languages_count to monitored_sites with defensive backfill."""
+    _ = inspector
+    add_column(
+        conn=conn,
+        table_name="monitored_sites",
+        column_name="static_language",
+        mysql_definition="VARCHAR(16) NOT NULL DEFAULT 'en-US'",
+        sqlite_definition="VARCHAR(16) NOT NULL DEFAULT 'en-US'",
+    )
+    add_column(
+        conn=conn,
+        table_name="monitored_sites",
+        column_name="random_languages_count",
+        mysql_definition="INT NOT NULL DEFAULT 2",
+        sqlite_definition="INTEGER NOT NULL DEFAULT 2",
+    )
+
+    if table_exists(conn, "monitored_sites"):
+        conn.execute(
+            text(
+                "UPDATE monitored_sites SET static_language = 'en-US' "
+                "WHERE static_language IS NULL OR TRIM(static_language) = ''"
+            )
+        )
+        conn.execute(
+            text(
+                "UPDATE monitored_sites SET random_languages_count = 2 "
+                "WHERE random_languages_count IS NULL OR random_languages_count < 0"
+            )
+        )
+
+
+def _downgrade_v4_to_v3(conn: Connection, inspector: Inspector) -> None:
+    """Drop v4 columns from monitored_sites and remove version 4 record from schema_versions."""
+    _ = inspector
+    drop_column(
+        conn=conn,
+        table_name="monitored_sites",
+        column_name="random_languages_count",
+    )
+    drop_column(
+        conn=conn,
+        table_name="monitored_sites",
+        column_name="static_language",
+    )
+    if table_exists(conn, "schema_versions"):
+        conn.execute(text("DELETE FROM schema_versions WHERE version = :ver"), {"ver": 4})
+
+
 MIGRATIONS: list[MigrationRevision] = [
     MigrationRevision(
         version=2,
@@ -263,6 +312,12 @@ MIGRATIONS: list[MigrationRevision] = [
         description="Normalize monitored_sites context_description and evaluate_random_languages_with_llm columns and defaults",
         upgrade=_upgrade_v2_to_v3,
         downgrade=_downgrade_v3_to_v2,
+    ),
+    MigrationRevision(
+        version=4,
+        description="Add static_language and random_languages_count to monitored_sites",
+        upgrade=_upgrade_v3_to_v4,
+        downgrade=_downgrade_v4_to_v3,
     ),
 ]
 

@@ -19,6 +19,11 @@ CONTESTO OPERATIVO SPECIFICO DEL SITO:
 Nel payload utente riceverai il campo `site_context_description`, che descrive la funzione operativa specifica del sito monitorato (ad esempio: portale istituzionale, piattaforma di scambio dati con enti esterni, dashboard di rilevamento sensori ambientali/sismologici/oceanografici, portale di progetto scientifico).
 Devi valutare la coerenza delle modifiche **in relazione sia al profilo scientifico/istituzionale di OGS sia allo specifico contesto operativo dichiarato in `site_context_description`**.
 
+MODALITÀ DI CONFRONTO LINGUE RANDOMICHE (`RANDOM_LANGUAGE_VS_STATIC_BASELINE`):
+Quando `analysis_mode` è `RANDOM_LANGUAGE_VS_STATIC_BASELINE`, il diff confronta la pagina renderizzata in una lingua estratta casualmente (`language_locale`) rispetto alla baseline approvata nella lingua statica di riferimento del sito (`reference_language`):
+- Traduzioni legittime coerenti con i contenuti scientifici/istituzionali del sito o varianti che ricadono sulla lingua principale del portale devono essere valutate **COHERENT** (con `risk_score` basso).
+- Fenomeni di cloaking malevolo (es. pagine in lingua straniera che mostrano spam SEO, casinò, farmaci, criptovalute, propaganda, link esterni non istituzionali o defacement assenti nella baseline statica) devono essere valutati **SUSPICIOUS** o **DEFACED**.
+
 CRITERI DI VALUTAZIONE:
 1. Aggiornamenti LEGITTIMI (verdetto: COHERENT):
    - Nuovi bandi di gara, avvisi pubblici, concorsi, assegni di ricerca, borse di studio.
@@ -91,6 +96,8 @@ async def analyze_with_qwen(
     site_context_description: str = "",
     diff_patch_text: str | None = None,
     is_initial_cloaking_check: bool = False,
+    reference_language: str = "en-US",
+    is_random_language_comparison: bool = False,
     settings: Settings | None = None,
 ) -> LLMSemanticAnalysis:
     """Invoke Qwen LLM asynchronously to classify heuristic changes or potential cloaking."""
@@ -111,22 +118,26 @@ async def analyze_with_qwen(
     truncated_text = normalized_text[:8000]
     cleaned_context = site_context_description.strip()
 
+    if is_random_language_comparison:
+        analysis_mode = "RANDOM_LANGUAGE_VS_STATIC_BASELINE"
+    elif is_initial_cloaking_check:
+        analysis_mode = "INITIAL_RANDOM_LANGUAGE_CLOAKING_CHECK"
+    else:
+        analysis_mode = "HEURISTIC_DIFF_VERIFICATION"
+
     user_prompt_payload = {
         "site_name": site_name,
         "root_url": root_url,
         "site_context_description": cleaned_context
         or "(nessuna descrizione operativa aggiuntiva specificata)",
         "page_url": page_url,
+        "reference_language": reference_language,
         "language_locale": language,
-        "analysis_mode": (
-            "INITIAL_RANDOM_LANGUAGE_CLOAKING_CHECK"
-            if is_initial_cloaking_check
-            else "HEURISTIC_DIFF_VERIFICATION"
-        ),
+        "analysis_mode": analysis_mode,
         "diff_ratio_percent": round(diff_ratio, 4),
         "visual_phash_distance": visual_diff_distance,
         "new_external_domains": new_external_domains,
-        "unified_diff_patch": truncated_patch or "(nessun diff disponibile - prima rilevazione lingua)",
+        "unified_diff_patch": truncated_patch or "(nessun diff disponibile)",
         "current_normalized_text_and_external_links": truncated_text,
     }
 

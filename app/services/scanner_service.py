@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.database import SessionLocal
+from app.core.locales import DEFAULT_STATIC_LANGUAGE
 from app.models.domain import MonitoredSite, ScanExecution, ScanPageResult, utcnow
 from app.services.crawler import crawl_site, select_scan_languages
 from app.services.detector import evaluate_page_against_baseline
@@ -33,7 +34,10 @@ def create_scan_execution(
     triggered_by: str = "manual",
 ) -> ScanExecution:
     """Create and persist a RUNNING ScanExecution record so callers immediately get scan_id."""
-    languages = select_scan_languages()
+    languages = select_scan_languages(
+        static_language=site.static_language,
+        random_languages_count=site.random_languages_count,
+    )
     scan = ScanExecution(
         site_id=site.id,
         triggered_by=triggered_by,
@@ -71,7 +75,17 @@ async def execute_scan_background(scan_id: int) -> None:
             db.commit()
             return
 
-        languages = list(scan.languages_used or select_scan_languages())
+        reference_language = (
+            str(site.static_language or DEFAULT_STATIC_LANGUAGE).strip()
+            or DEFAULT_STATIC_LANGUAGE
+        )
+        languages = list(
+            scan.languages_used
+            or select_scan_languages(
+                static_language=reference_language,
+                random_languages_count=site.random_languages_count,
+            )
+        )
         artifacts = await crawl_site(
             site_id=site.id,
             scan_id=scan.id,
@@ -91,11 +105,13 @@ async def execute_scan_background(scan_id: int) -> None:
             llm_anomalies: list[str] | None = None
 
             if evaluation.should_invoke_llm:
+                is_random_comparison = artifact.language != reference_language
                 llm_analysis = await analyze_with_qwen(
                     site_name=site.name,
                     root_url=site.root_url,
                     page_url=artifact.page_url,
                     language=artifact.language,
+                    reference_language=reference_language,
                     normalized_text=artifact.normalized_text,
                     diff_ratio=evaluation.diff_ratio,
                     visual_diff_distance=evaluation.visual_diff_distance,
@@ -103,6 +119,7 @@ async def execute_scan_background(scan_id: int) -> None:
                     site_context_description=site.context_description or "",
                     diff_patch_text=evaluation.diff_patch_text,
                     is_initial_cloaking_check=evaluation.is_baseline_created,
+                    is_random_language_comparison=is_random_comparison,
                 )
                 llm_verdict = llm_analysis.verdict
                 llm_risk_score = llm_analysis.risk_score

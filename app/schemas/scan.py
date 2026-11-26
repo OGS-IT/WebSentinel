@@ -14,6 +14,8 @@ class ScanPageResultResponse(BaseModel):
     scan_id: int
     page_url: str
     language: str
+    is_static_language: bool = True
+    compared_baseline_language: str | None = None
     http_status: int | None = None
     is_baseline_created: bool
     heuristic_changed: bool
@@ -68,6 +70,7 @@ class ScanDetailResponse(ScanSummaryResponse):
 
     site_name: str
     site_root_url: str
+    site_static_language: str
     page_results: list[ScanPageResultResponse]
 
 
