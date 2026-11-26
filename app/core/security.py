@@ -1,6 +1,7 @@
 """Authentication (Microsoft Entra ID OIDC, Dev Bypass, X-API-Key) and RBAC."""
 
 import hmac
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -11,6 +12,7 @@ from fastapi import Depends, Header, HTTPException, Request, status
 from app.core.config import Settings, get_settings
 
 VALID_ROLES = {"Admin", "Operator", "Viewer"}
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -40,8 +42,13 @@ class AuthenticatedUser:
     @classmethod
     def from_session_dict(cls, data: dict[str, Any]) -> "AuthenticatedUser":
         """Reconstruct AuthenticatedUser from signed session dictionary."""
-        raw_roles = data.get("roles") or ["Viewer"]
-        roles = [r for r in raw_roles if r in VALID_ROLES] or ["Viewer"]
+        raw_roles = data.get("roles")
+        role_names = {role.lower(): role for role in VALID_ROLES}
+        roles = (
+            [role_names[str(role).lower()] for role in raw_roles if str(role).lower() in role_names]
+            if isinstance(raw_roles, list)
+            else []
+        )
         return cls(
             email=str(data.get("email", "")),
             name=str(data.get("name", data.get("email", "Utente OGS"))),
@@ -71,12 +78,16 @@ def verify_institutional_domain(email: str, allowed_domain: str) -> bool:
 
 
 def extract_entra_roles(id_token_claims: dict[str, Any]) -> list[str]:
-    """Extract App Roles from Entra ID token claims, falling back to ['Viewer']."""
+    """Extract only explicitly assigned, supported App Roles from Entra ID claims."""
     raw_roles = id_token_claims.get("roles")
     if not isinstance(raw_roles, list):
-        return ["Viewer"]
-    matched = [str(role) for role in raw_roles if str(role) in VALID_ROLES]
-    return matched if matched else ["Viewer"]
+        return []
+    role_names = {role.lower(): role for role in VALID_ROLES}
+    return [
+        role_names[str(role).lower()]
+        for role in raw_roles
+        if str(role).lower() in role_names
+    ]
 
 
 def get_current_user(
@@ -108,6 +119,16 @@ def get_current_user(
     if isinstance(session_user, dict) and session_user.get("email"):
         user = AuthenticatedUser.from_session_dict(session_user)
         if verify_institutional_domain(user.email, settings.ALLOWED_INSTITUTIONAL_DOMAIN):
+            if not user.roles:
+                request.session.clear()
+                logger.warning(
+                    "Denied session access for %s: no valid application role assigned.",
+                    user.email,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Accesso negato: nessun ruolo applicativo assegnato all'utente.",
+                )
             return user
 
     # 3. Local Development Bypass (strictly restricted to ENVIRONMENT == 'development')

@@ -1,16 +1,19 @@
 /**
- * OGS Web Integrity Sentinel (v2.1.0) - Alpine.js SPA Controller
+ * OGS Web Integrity Sentinel (v2.3.0) - Alpine.js SPA Controller
  * Consumes exclusively /api/v1/* endpoints.
  */
 function sentinelApp() {
   return {
     user: null,
     authLoading: true,
+    authError: null,
     view: "dashboard", // 'dashboard' | 'history' | 'scan_detail'
 
     sites: [],
     selectedSite: null,
     triggeringSiteId: null,
+    stoppingSiteId: null,
+    stoppingScanId: null,
 
     availableLocales: [
       { code: "en-US", label: "Inglese (Stati Uniti) — en-US" },
@@ -66,6 +69,31 @@ function sentinelApp() {
       return this.user.roles.includes("Admin") || this.user.roles.includes("Operator");
     },
 
+    get isSelectedSiteRunning() {
+      return Boolean(
+        this.selectedSite &&
+        (this.selectedSite.last_scan_status === "RUNNING" ||
+          this.scanHistory.items.some(
+            (item) => item.site_id === this.selectedSite.id && item.status === "RUNNING"
+          ))
+      );
+    },
+
+    get canApproveSelectedBaseline() {
+      const result = this.selectedPageResult;
+      return Boolean(
+        result &&
+          result.language === this.scanDetail?.site_static_language &&
+          !result.is_baseline_created &&
+          !(typeof result.llm_reasoning === "string" &&
+            result.llm_reasoning.startsWith("Contenuto approvato manualmente")) &&
+          (Boolean(result.heuristic_changed) ||
+            Number(result.diff_ratio || 0) > 0 ||
+            (result.visual_diff_distance !== null &&
+              Number(result.visual_diff_distance) > 0))
+      );
+    },
+
     get activeSitesCount() {
       return this.sites.filter((s) => s.is_active).length;
     },
@@ -101,10 +129,46 @@ function sentinelApp() {
     },
 
     async init() {
+      if (new URLSearchParams(window.location.search).get("auth_error") === "unauthorized_role") {
+        this.authError = "unauthorized_role";
+        window.history.replaceState({}, document.title, window.location.pathname);
+      }
       await this.fetchCurrentUser();
       if (this.user) {
         await Promise.all([this.loadLocales(), this.loadSites()]);
       }
+    },
+
+    syncScanPolling() {
+      const shouldPoll =
+        (this.view === "dashboard" && this.sites.some((site) => site.last_scan_status === "RUNNING")) ||
+        (this.view === "history" && this.isSelectedSiteRunning);
+      if (!shouldPoll) {
+        this.stopPolling();
+        return;
+      }
+      if (this.pollTimer) return;
+
+      this.pollTimer = setInterval(async () => {
+        if (this.view === "dashboard") {
+          await this.loadSites();
+          return;
+        }
+        if (this.view !== "history" || !this.selectedSite) {
+          this.stopPolling();
+          return;
+        }
+        try {
+          this.scanHistory = await this.apiFetch(
+            `/api/v1/sites/${this.selectedSite.id}/scans?page=${this.scanHistory.page}&page_size=${this.scanHistory.page_size}`
+          );
+          this.selectedSite = await this.apiFetch(`/api/v1/sites/${this.selectedSite.id}`);
+          this.syncScanPolling();
+        } catch (err) {
+          this.stopPolling();
+          this.notify(err.message, "error");
+        }
+      }, 3000);
     },
 
     notify(message, type = "info") {
@@ -134,6 +198,11 @@ function sentinelApp() {
         throw new Error("Sessione non autenticata o scaduta.");
       }
 
+      if (response.status === 403 && url === "/api/v1/auth/me") {
+        this.user = null;
+        this.authError = "unauthorized_role";
+      }
+
       if (response.status === 204) {
         return null;
       }
@@ -144,6 +213,12 @@ function sentinelApp() {
         if (contentType.includes("application/json")) {
           const errJson = await response.json();
           errDetail = errJson.detail || errDetail;
+        }
+        if (response.status === 403 &&
+            errDetail === "Accesso negato: nessun ruolo applicativo assegnato all'utente.") {
+          this.user = null;
+          this.authError = "unauthorized_role";
+          this.stopPolling();
         }
         throw new Error(errDetail);
       }
@@ -204,6 +279,7 @@ function sentinelApp() {
     async loadSites() {
       try {
         this.sites = await this.apiFetch("/api/v1/sites");
+        this.syncScanPolling();
       } catch (err) {
         this.notify(err.message, "error");
       }
@@ -368,6 +444,52 @@ function sentinelApp() {
       }
     },
 
+    async stopSiteScan(site) {
+      this.stoppingSiteId = site.id;
+      try {
+        const res = await this.apiFetch(`/api/v1/sites/${site.id}/scan/stop`, {
+          method: "POST",
+        });
+        this.notify(
+          `Richiesta di interruzione per la scansione #${res.scan_id} inviata.`,
+          "success"
+        );
+        await this.loadSites();
+        if (this.view === "history" && this.selectedSite?.id === site.id) {
+          const updatedSite = this.sites.find((item) => item.id === site.id);
+          if (updatedSite) this.selectedSite = updatedSite;
+          await this.openSiteHistory(this.selectedSite, this.scanHistory.page);
+        }
+      } catch (err) {
+        this.notify(err.message, "error");
+      } finally {
+        this.stoppingSiteId = null;
+        this.syncScanPolling();
+      }
+    },
+
+    async stopCurrentScan() {
+      if (!this.scanDetail || this.scanDetail.status !== "RUNNING") return;
+      const scanId = this.scanDetail.id;
+      this.stoppingScanId = scanId;
+      try {
+        const res = await this.apiFetch(`/api/v1/scans/${scanId}/stop`, {
+          method: "POST",
+        });
+        this.notify(`Richiesta di interruzione per la scansione #${res.scan_id} inviata.`, "success");
+        if (this.view === "scan_detail" && this.scanDetail?.id === scanId) {
+          await this.fetchScanDetailData(scanId);
+          if (this.scanDetail?.id === scanId && this.scanDetail.status !== "RUNNING") {
+            this.stopPolling();
+          }
+        }
+      } catch (err) {
+        this.notify(err.message, "error");
+      } finally {
+        this.stoppingScanId = null;
+      }
+    },
+
     async openSiteHistory(site, page = 1) {
       this.stopPolling();
       if (site) {
@@ -381,6 +503,7 @@ function sentinelApp() {
         this.scanHistory = await this.apiFetch(
           `/api/v1/sites/${this.selectedSite.id}/scans?page=${page}&page_size=${this.scanHistory.page_size}`
         );
+        this.syncScanPolling();
       } catch (err) {
         this.notify(err.message, "error");
       }

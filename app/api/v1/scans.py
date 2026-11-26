@@ -25,8 +25,9 @@ from app.schemas.scan import (
     ScanPageResultResponse,
     ScanSummaryResponse,
 )
+from app.schemas.site import ScanStopResponse
 from app.services.detector import compute_sha256
-from app.services.scanner_service import compute_overall_verdict
+from app.services.scanner_service import compute_overall_verdict, request_scan_stop
 
 router = APIRouter(tags=["Scans & Artifacts"])
 
@@ -180,6 +181,33 @@ def get_scan_detail(
     )
 
 
+@router.post("/scans/{scan_id}/stop", response_model=ScanStopResponse)
+def stop_scan(
+    scan_id: int,
+    db: Session = Depends(get_db),
+    _: AuthenticatedUser = Depends(require_roles(["Admin", "Operator"])),
+) -> ScanStopResponse:
+    """Request cancellation of the specified running scan."""
+    try:
+        scan = request_scan_stop(db, scan_id)
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"ScanExecution {scan_id} not found.",
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="La scansione specificata non è in corso.",
+        ) from exc
+    return ScanStopResponse(
+        scan_id=scan.id,
+        site_id=scan.site_id,
+        status=scan.status,
+        message="Richiesta di interruzione scansione inviata.",
+    )
+
+
 @router.post(
     "/scans/pages/{page_result_id}/approve-baseline",
     response_model=BaselineApproveResponse,
@@ -216,6 +244,27 @@ def approve_page_as_baseline(
             detail=(
                 f"Le lingue randomiche ({page_result.language}) non creano baseline: "
                 f"approva la baseline dalla lingua statica di riferimento ({site_static_lang})."
+            ),
+        )
+
+    if (
+        page_result.is_baseline_created
+        or (page_result.llm_reasoning or "").startswith("Contenuto approvato manualmente")
+        or (
+            not page_result.heuristic_changed
+            and float(page_result.diff_ratio or 0.0) == 0.0
+            and (
+                page_result.visual_diff_distance is None
+                or int(page_result.visual_diff_distance) == 0
+            )
+        )
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "Impossibile approvare la baseline: la pagina ha già determinato il salvataggio "
+                "della baseline iniziale, non presenta modifiche rispetto alla baseline "
+                "di riferimento oppure è già stata approvata manualmente."
             ),
         )
 

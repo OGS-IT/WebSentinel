@@ -1,5 +1,6 @@
 """REST API v1 authentication endpoints (Microsoft Entra ID OIDC & Dev Bypass)."""
 
+import logging
 import secrets
 from typing import Any
 
@@ -17,6 +18,7 @@ from app.core.security import (
 from app.schemas.auth import LogoutResponse, UserProfileResponse
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
+logger = logging.getLogger(__name__)
 
 
 @router.get("/login")
@@ -57,6 +59,13 @@ def auth_callback(
 ) -> RedirectResponse:
     """Handle Microsoft Entra ID OIDC redirect callback, validate ogs.it domain, and set session."""
     if error:
+        if error == "access_denied" or "AADSTS50105" in (error_description or ""):
+            request.session.clear()
+            logger.warning("Rejected Entra ID login: application assignment required.")
+            return RedirectResponse(
+                url="/?auth_error=unauthorized_role",
+                status_code=status.HTTP_302_FOUND,
+            )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=f"Entra ID authentication error: {error} - {error_description or ''}",
@@ -104,6 +113,16 @@ def auth_callback(
 
     display_name = str(claims.get("name") or email)
     roles = extract_entra_roles(claims)
+    if not roles:
+        request.session.clear()
+        logger.warning(
+            "Rejected Entra ID login for %s: no valid application role assigned.",
+            email,
+        )
+        return RedirectResponse(
+            url="/?auth_error=unauthorized_role",
+            status_code=status.HTTP_302_FOUND,
+        )
 
     user = AuthenticatedUser(
         email=email,

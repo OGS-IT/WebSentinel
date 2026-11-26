@@ -21,8 +21,9 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from app.api.v1 import auth, scans, sites
 from app.core.config import get_settings
-from app.core.database import engine, init_db
+from app.core.database import SessionLocal, engine, init_db
 from app.core.migrations import get_current_schema_version
+from app.services.scanner_service import cleanup_stale_running_scans
 from app.services.scheduler import sentinel_scheduler
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -36,6 +37,11 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     _ = settings.artifacts_base_path
     init_db()
+    db = SessionLocal()
+    try:
+        cleanup_stale_running_scans(db)
+    finally:
+        db.close()
     sentinel_scheduler.start()
     try:
         yield
@@ -53,7 +59,7 @@ def create_app() -> FastAPI:
             "Sistema di monitoraggio anti-defacement e verifica dell'integrità dei siti web "
             "istituzionali e portali di interscambio dati per OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)."
         ),
-        version="2.1.0",
+        version="2.3.0",
         lifespan=lifespan,
     )
 
@@ -91,7 +97,7 @@ def create_app() -> FastAPI:
         return {
             "status": "healthy",
             "service": settings.APP_NAME,
-            "version": "2.1.0",
+            "version": "2.3.0",
             "environment": settings.ENVIRONMENT,
             "db_schema_version": get_current_schema_version(engine),
         }

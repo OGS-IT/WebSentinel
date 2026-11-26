@@ -1,6 +1,9 @@
-"""Unit and integration tests for v2.1.0 migrations (v4), static baseline vs random locales, and API."""
+"""Unit and integration tests for v2.3.0 migrations (v5), authentication, and scan APIs."""
 
 import asyncio
+import base64
+import json
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -10,6 +13,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from sqlalchemy import func, inspect, select, text
 from sqlalchemy.orm import Session
+from itsdangerous import TimestampSigner
 
 from app.core.config import Settings
 from app.core.database import build_engine
@@ -26,6 +30,7 @@ from app.core.migrations import (
     get_current_schema_version,
     run_migrations,
 )
+from app.core.security import AuthenticatedUser, extract_entra_roles
 from app.models.domain import (
     MonitoredSite,
     PageBaseline,
@@ -33,6 +38,7 @@ from app.models.domain import (
     ScanPageResult,
     utcnow,
 )
+from app.services import scanner_service
 from app.services.crawler import (
     CrawledPageArtifact,
     normalize_html_content,
@@ -49,6 +55,16 @@ def _write_dummy_png(path: Path, color: tuple[int, int, int]) -> None:
         for y in range(10, 60):
             img.putpixel((x, y), (255 - color[0], 255 - color[1], 255 - color[2]))
     img.save(path, format="PNG")
+
+
+def _set_signed_session_cookie(
+    client: TestClient,
+    session_data: dict[str, object],
+    secret_key: str,
+) -> None:
+    encoded_session = base64.b64encode(json.dumps(session_data).encode("utf-8"))
+    signed_session = TimestampSigner(secret_key).sign(encoded_session)
+    client.cookies.set("ogs_sentinel_session", signed_session.decode("utf-8"))
 
 
 def _make_artifact(
@@ -83,6 +99,111 @@ def _make_artifact(
     )
 
 
+def test_entra_auth_requires_explicit_valid_application_roles(
+    client: TestClient,
+    test_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert extract_entra_roles({}) == []
+    assert extract_entra_roles({"roles": "Admin"}) == []
+    assert extract_entra_roles({"roles": ["other", "viewer", "OPERATOR"]}) == [
+        "Viewer",
+        "Operator",
+    ]
+    assert AuthenticatedUser.from_session_dict(
+        {"email": "person@ogs.it", "roles": ["unknown"]}
+    ).roles == []
+
+    _set_signed_session_cookie(
+        client,
+        {"user": {"email": "person@ogs.it", "roles": []}},
+        test_settings.SECRET_KEY,
+    )
+    unauthorized_api = client.get("/api/v1/auth/me")
+    assert unauthorized_api.status_code == 403
+    assert unauthorized_api.json()["detail"] == (
+        "Accesso negato: nessun ruolo applicativo assegnato all'utente."
+    )
+
+    claims: dict[str, object] = {
+        "preferred_username": "person@ogs.it",
+        "name": "OGS Person",
+    }
+    mock_msal_app = type(
+        "MockMsalApp",
+        (),
+        {
+            "acquire_token_by_authorization_code": lambda self, **kwargs: {
+                "id_token_claims": claims
+            }
+        },
+    )()
+    monkeypatch.setattr("app.api.v1.auth.build_msal_app", lambda settings: mock_msal_app)
+
+    _set_signed_session_cookie(
+        client,
+        {"oauth_state": "callback-state", "user": {"email": "stale@ogs.it"}},
+        test_settings.SECRET_KEY,
+    )
+    rejected_callback = client.get(
+        "/api/v1/auth/callback?code=auth-code&state=callback-state",
+        follow_redirects=False,
+    )
+    assert rejected_callback.status_code == 302
+    assert rejected_callback.headers["location"] == "/?auth_error=unauthorized_role"
+    assert "ogs_sentinel_session" in rejected_callback.headers.get("set-cookie", "")
+
+    claims["roles"] = ["operator"]
+    _set_signed_session_cookie(
+        client,
+        {"oauth_state": "authorized-state"},
+        test_settings.SECRET_KEY,
+    )
+    authorized_callback = client.get(
+        "/api/v1/auth/callback?code=auth-code&state=authorized-state",
+        follow_redirects=False,
+    )
+    assert authorized_callback.status_code == 302
+    assert authorized_callback.headers["location"] == "/"
+    authorized_profile = client.get("/api/v1/auth/me")
+    assert authorized_profile.status_code == 200
+    assert authorized_profile.json()["roles"] == ["Operator"]
+
+
+@pytest.mark.parametrize(
+    ("error", "description"),
+    [
+        ("access_denied", "User not assigned"),
+        ("unauthorized_client", "AADSTS50105: User not assigned"),
+    ],
+)
+def test_entra_assignment_error_clears_session_and_redirects(
+    client: TestClient, test_settings: Settings, error: str, description: str
+) -> None:
+    _set_signed_session_cookie(
+        client,
+        {"oauth_state": "state", "user": {"email": "stale@ogs.it", "roles": ["Admin"]}},
+        test_settings.SECRET_KEY,
+    )
+    response = client.get(
+        "/api/v1/auth/callback",
+        params={"error": error, "error_description": description, "state": "state"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 302
+    assert response.headers["location"] == "/?auth_error=unauthorized_role"
+    assert "ogs_sentinel_session=null" in response.headers["set-cookie"]
+
+
+def test_unrelated_entra_error_keeps_existing_error_response(client: TestClient) -> None:
+    response = client.get(
+        "/api/v1/auth/callback",
+        params={"error": "server_error", "error_description": "Service unavailable"},
+    )
+    assert response.status_code == 401
+    assert "server_error" in response.json()["detail"]
+
+
 def test_locales_catalog_completeness_and_helpers() -> None:
     assert DEFAULT_STATIC_LANGUAGE == "en-US"
     assert DEFAULT_RANDOM_LANGUAGES_COUNT == 2
@@ -94,44 +215,29 @@ def test_locales_catalog_completeness_and_helpers() -> None:
     assert is_supported_locale("") is False
 
 
-def test_schema_migrations_fresh_v1_v2_v3_v4_and_downgrade(tmp_path: Path) -> None:
-    assert TARGET_SCHEMA_VERSION == 4
+def test_schema_migrations_v1_to_v5_and_downgrade(tmp_path: Path) -> None:
+    assert TARGET_SCHEMA_VERSION == 5
 
-    # 1. Scenario A: Fresh empty database -> creates all tables and stamps TARGET_SCHEMA_VERSION (4)
+    # 1. Scenario A: Fresh empty database -> creates all tables and stamps TARGET_SCHEMA_VERSION (5)
     fresh_db_url = f"sqlite:///{(tmp_path / 'fresh.db').as_posix()}"
     fresh_engine = build_engine(fresh_db_url)
     final_ver = run_migrations(fresh_engine)
     assert final_ver == TARGET_SCHEMA_VERSION
-    assert get_current_schema_version(fresh_engine) == 4
+    assert get_current_schema_version(fresh_engine) == 5
     with fresh_engine.connect() as conn:
         cols = {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
         assert "context_description" in cols
         assert "evaluate_random_languages_with_llm" in cols
         assert "static_language" in cols
         assert "random_languages_count" in cols
+        scan_cols = {c["name"] for c in inspect(conn).get_columns("scan_executions")}
+        assert "cancel_requested" in scan_cols
     fresh_engine.dispose()
 
-    # 2. Scenario B: Pre-existing v3 database upgrades cleanly to v4 with backfill defaults
-    v3_db_url = f"sqlite:///{(tmp_path / 'existing_v3.db').as_posix()}"
-    v3_engine = build_engine(v3_db_url)
-    with v3_engine.begin() as conn:
-        conn.execute(
-            text(
-                """
-                CREATE TABLE schema_versions (
-                    version INTEGER PRIMARY KEY,
-                    description VARCHAR(255) NOT NULL,
-                    applied_at DATETIME NOT NULL
-                )
-                """
-            )
-        )
-        conn.execute(
-            text(
-                "INSERT INTO schema_versions (version, description, applied_at) "
-                "VALUES (3, 'v3 schema', '2026-03-01 00:00:00')"
-            )
-        )
+    # 2. Scenario B: A legacy v1 database upgrades incrementally through v5.
+    v1_db_url = f"sqlite:///{(tmp_path / 'existing_v1.db').as_posix()}"
+    v1_engine = build_engine(v1_db_url)
+    with v1_engine.begin() as conn:
         conn.execute(
             text(
                 """
@@ -139,8 +245,6 @@ def test_schema_migrations_fresh_v1_v2_v3_v4_and_downgrade(tmp_path: Path) -> No
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name VARCHAR(150) NOT NULL,
                     root_url VARCHAR(500) NOT NULL UNIQUE,
-                    context_description VARCHAR(2000) NOT NULL DEFAULT '',
-                    evaluate_random_languages_with_llm BOOLEAN NOT NULL DEFAULT 1,
                     is_active BOOLEAN NOT NULL DEFAULT 1,
                     scan_interval_minutes INTEGER NOT NULL DEFAULT 60,
                     max_pages INTEGER NOT NULL DEFAULT 15,
@@ -155,43 +259,77 @@ def test_schema_migrations_fresh_v1_v2_v3_v4_and_downgrade(tmp_path: Path) -> No
         conn.execute(
             text(
                 "INSERT INTO monitored_sites (name, root_url, created_at) "
-                "VALUES ('OGS v3 Portal', 'https://v3.ogs.it', '2026-03-01 00:00:00')"
+                "VALUES ('OGS v1 Portal', 'https://v1.ogs.it', '2026-03-01 00:00:00')"
             )
         )
+        conn.execute(
+            text(
+                """
+                CREATE TABLE scan_executions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    site_id INTEGER NOT NULL,
+                    status VARCHAR(32) NOT NULL DEFAULT 'RUNNING'
+                )
+                """
+            )
+        )
+        conn.execute(
+            text("INSERT INTO scan_executions (site_id, status) VALUES (1, 'COMPLETED')")
+        )
 
-    assert run_migrations(v3_engine) == 4
-    assert get_current_schema_version(v3_engine) == 4
+    assert run_migrations(v1_engine) == 5
+    assert get_current_schema_version(v1_engine) == 5
+    assert run_migrations(v1_engine) == 5
 
-    with v3_engine.connect() as conn:
-        cols_v4 = {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
-        assert "static_language" in cols_v4
-        assert "random_languages_count" in cols_v4
+    with v1_engine.connect() as conn:
+        cols_v5 = {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
+        assert "context_description" in cols_v5
+        assert "evaluate_random_languages_with_llm" in cols_v5
+        assert "static_language" in cols_v5
+        assert "random_languages_count" in cols_v5
+        assert "cancel_requested" in {
+            c["name"] for c in inspect(conn).get_columns("scan_executions")
+        }
         row = conn.execute(
             text(
                 "SELECT static_language, random_languages_count "
-                "FROM monitored_sites WHERE root_url = 'https://v3.ogs.it'"
+                "FROM monitored_sites WHERE root_url = 'https://v1.ogs.it'"
             )
         ).fetchone()
         assert row is not None
         assert row[0] == "en-US"
         assert int(row[1]) == 2
+        assert conn.execute(
+            text("SELECT cancel_requested FROM scan_executions WHERE id = 1")
+        ).scalar_one() == 0
 
-    # 3. Controlled downgrade v4 -> v3 drops static_language and random_languages_count
-    downgraded_ver = downgrade_migrations(v3_engine, target_version=3)
-    assert downgraded_ver == 3
-    assert get_current_schema_version(v3_engine) == 3
+    # 3. Controlled downgrade v5 -> v4 removes cancellation flag; re-upgrade and roll back to v1.
+    assert downgrade_migrations(v1_engine, target_version=4) == 4
+    assert get_current_schema_version(v1_engine) == 4
+    with v1_engine.connect() as conn:
+        assert "cancel_requested" not in {
+            c["name"] for c in inspect(conn).get_columns("scan_executions")
+        }
 
-    with v3_engine.connect() as conn:
+    assert run_migrations(v1_engine) == 5
+    assert downgrade_migrations(v1_engine, target_version=1) == 1
+    assert get_current_schema_version(v1_engine) == 1
+    with v1_engine.connect() as conn:
         cols_after_drop = {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
+        assert "context_description" not in cols_after_drop
+        assert "evaluate_random_languages_with_llm" not in cols_after_drop
         assert "static_language" not in cols_after_drop
         assert "random_languages_count" not in cols_after_drop
+        assert "cancel_requested" not in {
+            c["name"] for c in inspect(conn).get_columns("scan_executions")
+        }
         versions = [
             r[0]
             for r in conn.execute(text("SELECT version FROM schema_versions")).fetchall()
         ]
-        assert versions == [3]
+        assert versions == [1]
 
-    v3_engine.dispose()
+    v1_engine.dispose()
 
 
 def test_select_scan_languages_static_plus_n_random_from_full_catalog() -> None:
@@ -431,14 +569,14 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
     test_settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Health check includes version 2.1.0
+    # Health check includes version 2.3.0
     health_resp = client.get("/health")
     assert health_resp.status_code == 200
-    assert health_resp.json()["version"] == "2.1.0"
+    assert health_resp.json()["version"] == "2.3.0"
 
     index_resp = client.get("/")
     assert index_resp.status_code == 200
-    assert "/static/app.js?v=2.1.0" in index_resp.text
+    assert "/static/app.js?v=2.3.0" in index_resp.text
 
     # GET /api/v1/sites/languages returns full catalog (must not collide with /{site_id})
     langs_resp = client.get("/api/v1/sites/languages")
@@ -507,6 +645,11 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
     scan_id = trigger_json["scan_id"]
     assert trigger_json["languages_used"][0] == "it-IT"
     assert len(trigger_json["languages_used"]) == 4
+    duplicate_trigger = client.post(
+        f"/api/v1/sites/{site_id}/scan",
+        headers={"X-API-Key": test_settings.MASTER_API_KEY},
+    )
+    assert duplicate_trigger.status_code == 409
 
     # Create static baseline (it-IT) and two ScanPageResult rows (it-IT and ja-JP)
     artifact_dir = Path(test_settings.ARTIFACTS_DIR) / f"site_{site_id}" / f"scan_{scan_id}"
@@ -553,7 +696,35 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
         page_url="https://dpc-data.ogs.it",
         language="it-IT",
         http_status=200,
+        is_baseline_created=False,
+        heuristic_changed=True,
+        diff_ratio=4.0,
+        visual_diff_distance=2,
+        llm_invoked=False,
+        raw_html_path=raw_it.as_posix(),
+        normalized_text_path=norm_it.as_posix(),
+        screenshot_path=png_it.as_posix(),
+    )
+    res_initial = ScanPageResult(
+        scan_id=scan_id,
+        page_url="https://dpc-data.ogs.it/initial",
+        language="it-IT",
+        http_status=200,
         is_baseline_created=True,
+        heuristic_changed=False,
+        diff_ratio=0.0,
+        visual_diff_distance=0,
+        llm_invoked=False,
+        raw_html_path=raw_it.as_posix(),
+        normalized_text_path=norm_it.as_posix(),
+        screenshot_path=png_it.as_posix(),
+    )
+    res_unchanged = ScanPageResult(
+        scan_id=scan_id,
+        page_url="https://dpc-data.ogs.it/unchanged",
+        language="it-IT",
+        http_status=200,
+        is_baseline_created=False,
         heuristic_changed=False,
         diff_ratio=0.0,
         visual_diff_distance=0,
@@ -581,7 +752,7 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
         screenshot_path=png_ja.as_posix(),
         diff_patch_path=diff_ja.as_posix(),
     )
-    db_session.add_all([res_static, res_random])
+    db_session.add_all([res_static, res_random, res_initial, res_unchanged])
     db_session.commit()
     db_session.refresh(res_static)
     db_session.refresh(res_random)
@@ -610,6 +781,15 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
     assert approve_random_resp.status_code == 400
     assert "it-IT" in approve_random_resp.json()["detail"]
 
+    initial_approve_resp = client.post(
+        f"/api/v1/scans/pages/{res_initial.id}/approve-baseline"
+    )
+    assert initial_approve_resp.status_code == 400
+    unchanged_approve_resp = client.post(
+        f"/api/v1/scans/pages/{res_unchanged.id}/approve-baseline"
+    )
+    assert unchanged_approve_resp.status_code == 400
+
     # Approving baseline from static reference language succeeds with 200
     approve_static_resp = client.post(
         f"/api/v1/scans/pages/{res_static.id}/approve-baseline"
@@ -617,6 +797,141 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
     assert approve_static_resp.status_code == 200
     assert approve_static_resp.json()["language"] == "it-IT"
     assert approve_static_resp.json()["approved_by"] == "dev.admin@ogs.it"
+    assert client.post(
+        f"/api/v1/scans/pages/{res_static.id}/approve-baseline"
+    ).status_code == 400
 
     del_resp = client.delete(f"/api/v1/sites/{site_id}")
     assert del_resp.status_code == 204
+
+
+def test_site_scan_can_be_stopped_and_duplicate_start_is_rejected(
+    client: TestClient,
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    site_response = client.post(
+        "/api/v1/sites",
+        json={
+            "name": "Site cancellazione",
+            "root_url": "https://cancel.ogs.it",
+        },
+    )
+    assert site_response.status_code == 201
+    site_id = site_response.json()["id"]
+    monkeypatch.setattr("app.api.v1.sites.execute_scan_background", AsyncMock())
+
+    started = client.post(f"/api/v1/sites/{site_id}/scan")
+    assert started.status_code == 202
+    scan_id = started.json()["scan_id"]
+    duplicate = client.post(f"/api/v1/sites/{site_id}/scan")
+    assert duplicate.status_code == 409
+
+    stopped = client.post(f"/api/v1/sites/{site_id}/scan/stop")
+    assert stopped.status_code == 200
+    assert stopped.json()["scan_id"] == scan_id
+    assert stopped.json()["status"] == "CANCELLED"
+    scan = db_session.get(ScanExecution, scan_id)
+    assert scan is not None
+    assert scan.cancel_requested is True
+    assert scan.finished_at is not None
+
+    no_running_scan = client.post(f"/api/v1/sites/{site_id}/scan/stop")
+    assert no_running_scan.status_code == 409
+
+
+def test_stop_specific_scan_checks_identity_status_and_permissions(
+    client: TestClient, db_session: Session, test_settings: Settings
+) -> None:
+    site = MonitoredSite(name="Scan stop", root_url="https://scan-stop.ogs.it")
+    db_session.add(site)
+    db_session.commit()
+    running = scanner_service.create_scan_execution(db_session, site)
+    completed = ScanExecution(
+        site_id=site.id, status="COMPLETED", languages_used=["en-US"], finished_at=utcnow()
+    )
+    db_session.add(completed)
+    db_session.commit()
+    running_id, completed_id, site_id = running.id, completed.id, site.id
+
+    assert client.post("/api/v1/scans/999999/stop").status_code == 404
+    assert client.post(f"/api/v1/scans/{completed_id}/stop").status_code == 409
+    db_session.refresh(running)
+    assert running.status == "RUNNING"
+    assert not running.cancel_requested
+
+    _set_signed_session_cookie(
+        client,
+        {"user": {"email": "viewer@ogs.it", "roles": ["Viewer"]}},
+        test_settings.SECRET_KEY,
+    )
+    assert client.post(f"/api/v1/scans/{running_id}/stop").status_code == 403
+    client.cookies.clear()
+    _set_signed_session_cookie(
+        client,
+        {"user": {"email": "operator@ogs.it", "roles": ["Operator"]}},
+        test_settings.SECRET_KEY,
+    )
+
+    event = asyncio.Event()
+    scanner_service.ACTIVE_SCAN_CANCEL_EVENTS[running_id] = event
+    try:
+        response = client.post(f"/api/v1/scans/{running_id}/stop")
+        assert response.status_code == 200
+        assert response.json()["scan_id"] == running_id
+        assert response.json()["site_id"] == site_id
+        assert response.json()["status"] == "RUNNING"
+        assert event.is_set()
+        db_session.refresh(running)
+        assert running.cancel_requested
+    finally:
+        scanner_service.ACTIVE_SCAN_CANCEL_EVENTS.pop(running_id, None)
+
+    response = client.post(f"/api/v1/scans/{running_id}/stop")
+    assert response.status_code == 200
+    assert response.json()["status"] == "CANCELLED"
+    db_session.refresh(running)
+    assert running.finished_at is not None
+    assert running.error_message == scanner_service.CANCELLED_SCAN_MESSAGE
+    assert client.post(f"/api/v1/scans/{running_id}/stop").status_code == 409
+
+
+def test_background_scan_honors_cancellation_and_cleans_stale_runs(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    site = MonitoredSite(name="Cancellation worker", root_url="https://worker.ogs.it")
+    db_session.add(site)
+    db_session.commit()
+    db_session.refresh(site)
+    site_id = site.id
+    scan = scanner_service.create_scan_execution(db_session, site)
+    scan_id = scan.id
+
+    monkeypatch.setattr("app.services.scanner_service.SessionLocal", lambda: db_session)
+
+    async def cancel_during_crawl(
+        *, should_stop: Callable[[], bool] | None = None, **_: object
+    ) -> list[CrawledPageArtifact]:
+        event = scanner_service.ACTIVE_SCAN_CANCEL_EVENTS[scan_id]
+        event.set()
+        assert should_stop is not None and should_stop()
+        return []
+
+    monkeypatch.setattr("app.services.scanner_service.crawl_site", cancel_during_crawl)
+    asyncio.run(scanner_service.execute_scan_background(scan_id))
+
+    db_session.expire_all()
+    cancelled_scan = db_session.get(ScanExecution, scan_id)
+    assert cancelled_scan is not None
+    assert cancelled_scan.status == "CANCELLED"
+    assert cancelled_scan.error_message == "Scansione interrotta manualmente dall'operatore."
+    assert cancelled_scan.finished_at is not None
+    persisted_site = db_session.get(MonitoredSite, site_id)
+    assert persisted_site is not None
+    assert persisted_site.last_scan_at is None
+
+    stale_scan = scanner_service.create_scan_execution(db_session, persisted_site)
+    assert scanner_service.cleanup_stale_running_scans(db_session) == 1
+    db_session.refresh(stale_scan)
+    assert stale_scan.status == "FAILED"

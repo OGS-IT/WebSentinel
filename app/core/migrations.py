@@ -15,7 +15,7 @@ from app.models.domain import SchemaVersion, utcnow
 
 logger = logging.getLogger(__name__)
 
-TARGET_SCHEMA_VERSION: int = 4
+TARGET_SCHEMA_VERSION: int = 5
 BASELINE_V1_DESCRIPTION: str = "Baseline v1.0.0 schema"
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -300,6 +300,37 @@ def _downgrade_v4_to_v3(conn: Connection, inspector: Inspector) -> None:
         conn.execute(text("DELETE FROM schema_versions WHERE version = :ver"), {"ver": 4})
 
 
+def _upgrade_v4_to_v5(conn: Connection, inspector: Inspector) -> None:
+    """Add the cooperative scan-cancellation flag and normalize existing rows."""
+    _ = inspector
+    add_column(
+        conn=conn,
+        table_name="scan_executions",
+        column_name="cancel_requested",
+        mysql_definition="TINYINT(1) NOT NULL DEFAULT 0",
+        sqlite_definition="BOOLEAN NOT NULL DEFAULT 0",
+    )
+    if table_exists(conn, "scan_executions"):
+        conn.execute(
+            text(
+                "UPDATE scan_executions SET cancel_requested = 0 "
+                "WHERE cancel_requested IS NULL"
+            )
+        )
+
+
+def _downgrade_v5_to_v4(conn: Connection, inspector: Inspector) -> None:
+    """Drop the v5 cancellation flag and remove version 5 from schema_versions."""
+    _ = inspector
+    drop_column(
+        conn=conn,
+        table_name="scan_executions",
+        column_name="cancel_requested",
+    )
+    if table_exists(conn, "schema_versions"):
+        conn.execute(text("DELETE FROM schema_versions WHERE version = :ver"), {"ver": 5})
+
+
 MIGRATIONS: list[MigrationRevision] = [
     MigrationRevision(
         version=2,
@@ -318,6 +349,12 @@ MIGRATIONS: list[MigrationRevision] = [
         description="Add static_language and random_languages_count to monitored_sites",
         upgrade=_upgrade_v3_to_v4,
         downgrade=_downgrade_v4_to_v3,
+    ),
+    MigrationRevision(
+        version=5,
+        description="Add cooperative scan cancellation flag to scan_executions",
+        upgrade=_upgrade_v4_to_v5,
+        downgrade=_downgrade_v5_to_v4,
     ),
 ]
 

@@ -117,3 +117,12 @@ class ScanTriggerResponse(BaseModel):
     triggered_by: str
     languages_used: list[str]
     message: str
+
+
+class ScanStopResponse(BaseModel):
+    """Response returned when a running site scan is cancelled."""
+
+    scan_id: int
+    site_id: int
+    status: str
+    message: str

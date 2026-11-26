@@ -1,5 +1,6 @@
 """Scan orchestration service coordinating multi-language crawling, Tier 1 diff, and Tier 2 Qwen."""
 
+import asyncio
 import logging
 
 from sqlalchemy import select
@@ -13,6 +14,8 @@ from app.services.detector import evaluate_page_against_baseline
 from app.services.llm_analyzer import analyze_with_qwen
 
 logger = logging.getLogger(__name__)
+ACTIVE_SCAN_CANCEL_EVENTS: dict[int, asyncio.Event] = {}
+CANCELLED_SCAN_MESSAGE = "Scansione interrotta manualmente dall'operatore."
 
 
 def compute_overall_verdict(page_results: list[ScanPageResult]) -> str:
@@ -53,8 +56,82 @@ def create_scan_execution(
     return scan
 
 
+def is_scan_cancellation_requested(db: Session, scan_id: int) -> bool:
+    """Check both the in-process cancellation signal and the persisted cancellation flag."""
+    event = ACTIVE_SCAN_CANCEL_EVENTS.get(scan_id)
+    if event is not None and event.is_set():
+        return True
+    requested = db.execute(
+        select(ScanExecution.cancel_requested).where(ScanExecution.id == scan_id)
+    ).scalar_one_or_none()
+    return bool(requested)
+
+
+def _request_running_scan_stop(db: Session, scan: ScanExecution) -> ScanExecution:
+    scan.cancel_requested = True
+    event = ACTIVE_SCAN_CANCEL_EVENTS.get(scan.id)
+    if event is not None:
+        event.set()
+    else:
+        scan.status = "CANCELLED"
+        scan.finished_at = utcnow()
+        scan.error_message = CANCELLED_SCAN_MESSAGE
+    db.commit()
+    db.refresh(scan)
+    return scan
+
+
+def request_scan_stop(db: Session, scan_id: int) -> ScanExecution:
+    """Request cancellation of a specific running scan."""
+    scan = db.execute(
+        select(ScanExecution).where(ScanExecution.id == scan_id)
+    ).scalar_one_or_none()
+    if scan is None:
+        raise LookupError(f"ScanExecution {scan_id} not found.")
+    if scan.status != "RUNNING":
+        raise ValueError(f"ScanExecution {scan_id} is not running.")
+    return _request_running_scan_stop(db, scan)
+
+
+def request_site_scan_stop(db: Session, site_id: int) -> ScanExecution:
+    """Request cancellation of the latest running scan for a site."""
+    scan = db.execute(
+        select(ScanExecution)
+        .where(ScanExecution.site_id == site_id, ScanExecution.status == "RUNNING")
+        .order_by(ScanExecution.id.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    if scan is None:
+        raise LookupError(f"No running scan found for site {site_id}.")
+    return _request_running_scan_stop(db, scan)
+
+
+def cleanup_stale_running_scans(db: Session) -> int:
+    """Mark scans left running by a prior server process as failed."""
+    stale_scans = (
+        db.execute(
+            select(ScanExecution).where(ScanExecution.status == "RUNNING")
+        )
+        .scalars()
+        .all()
+    )
+    if not stale_scans:
+        return 0
+
+    now = utcnow()
+    for scan in stale_scans:
+        scan.status = "FAILED"
+        scan.finished_at = now
+        scan.error_message = "Scansione terminata in modo anomalo dopo il riavvio del server."
+    db.commit()
+    logger.warning("Marked %s stale RUNNING scans as FAILED during startup.", len(stale_scans))
+    return len(stale_scans)
+
+
 async def execute_scan_background(scan_id: int) -> None:
     """Run the complete two-tier detection pipeline asynchronously for a ScanExecution."""
+    cancel_event = asyncio.Event()
+    ACTIVE_SCAN_CANCEL_EVENTS[scan_id] = cancel_event
     db = SessionLocal()
     try:
         scan = db.execute(
@@ -62,6 +139,8 @@ async def execute_scan_background(scan_id: int) -> None:
         ).scalar_one_or_none()
         if scan is None:
             logger.error("ScanExecution %s not found; aborting background scan.", scan_id)
+            return
+        if scan.status != "RUNNING":
             return
 
         site = db.execute(
@@ -73,6 +152,19 @@ async def execute_scan_background(scan_id: int) -> None:
             scan.error_message = f"MonitoredSite {scan.site_id} not found."
             scan.finished_at = utcnow()
             db.commit()
+            return
+
+        def cancel_if_requested() -> bool:
+            if not is_scan_cancellation_requested(db, scan.id):
+                return False
+            scan.status = "CANCELLED"
+            scan.finished_at = utcnow()
+            scan.error_message = CANCELLED_SCAN_MESSAGE
+            db.commit()
+            logger.info("ScanExecution %s was cancelled by an operator.", scan.id)
+            return True
+
+        if cancel_if_requested():
             return
 
         reference_language = (
@@ -93,10 +185,15 @@ async def execute_scan_background(scan_id: int) -> None:
             max_pages=site.max_pages,
             crawl_depth=site.crawl_depth,
             languages=languages,
+            should_stop=lambda: is_scan_cancellation_requested(db, scan.id),
         )
+        if cancel_if_requested():
+            return
 
         created_results: list[ScanPageResult] = []
         for artifact in artifacts:
+            if cancel_if_requested():
+                return
             evaluation = evaluate_page_against_baseline(db=db, site=site, artifact=artifact)
 
             llm_verdict: str | None = None
@@ -105,6 +202,8 @@ async def execute_scan_background(scan_id: int) -> None:
             llm_anomalies: list[str] | None = None
 
             if evaluation.should_invoke_llm:
+                if cancel_if_requested():
+                    return
                 is_random_comparison = artifact.language != reference_language
                 llm_analysis = await analyze_with_qwen(
                     site_name=site.name,
@@ -125,6 +224,8 @@ async def execute_scan_background(scan_id: int) -> None:
                 llm_risk_score = llm_analysis.risk_score
                 llm_reasoning = llm_analysis.reasoning
                 llm_anomalies = llm_analysis.anomalies
+                if cancel_if_requested():
+                    return
 
             page_result = ScanPageResult(
                 scan_id=scan.id,
@@ -153,6 +254,9 @@ async def execute_scan_background(scan_id: int) -> None:
             scan.overall_verdict = compute_overall_verdict(created_results)
             db.commit()
 
+        if cancel_if_requested():
+            return
+
         now = utcnow()
         scan.status = "COMPLETED"
         scan.overall_verdict = compute_overall_verdict(created_results)
@@ -174,4 +278,6 @@ async def execute_scan_background(scan_id: int) -> None:
             failed_scan.finished_at = utcnow()
             db.commit()
     finally:
+        if ACTIVE_SCAN_CANCEL_EVENTS.get(scan_id) is cancel_event:
+            ACTIVE_SCAN_CANCEL_EVENTS.pop(scan_id, None)
         db.close()

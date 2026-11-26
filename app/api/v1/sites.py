@@ -15,12 +15,17 @@ from app.core.security import AuthenticatedUser, get_current_user, require_roles
 from app.models.domain import MonitoredSite, ScanExecution
 from app.schemas.site import (
     LocaleOption,
+    ScanStopResponse,
     ScanTriggerResponse,
     SiteCreate,
     SiteResponse,
     SiteUpdate,
 )
-from app.services.scanner_service import create_scan_execution, execute_scan_background
+from app.services.scanner_service import (
+    create_scan_execution,
+    execute_scan_background,
+    request_site_scan_stop,
+)
 from app.services.scheduler import sentinel_scheduler
 
 router = APIRouter(prefix="/sites", tags=["Monitored Sites"])
@@ -227,6 +232,17 @@ def trigger_site_scan(
             detail=f"MonitoredSite {site_id} not found.",
         )
 
+    running_scan = db.execute(
+        select(ScanExecution.id)
+        .where(ScanExecution.site_id == site.id, ScanExecution.status == "RUNNING")
+        .limit(1)
+    ).scalar_one_or_none()
+    if running_scan is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="È già in corso una scansione per questo sito.",
+        )
+
     trigger_source = "api" if current_user.auth_method == "api_key" else "manual"
     scan = create_scan_execution(db=db, site=site, triggered_by=trigger_source)
     background_tasks.add_task(execute_scan_background, scan.id)
@@ -238,4 +254,39 @@ def trigger_site_scan(
         triggered_by=scan.triggered_by,
         languages_used=list(scan.languages_used or []),
         message="Scansione avviata in background.",
+    )
+
+
+@router.post(
+    "/{site_id}/scan/stop",
+    response_model=ScanStopResponse,
+)
+def stop_site_scan(
+    site_id: int,
+    db: Session = Depends(get_db),
+    _: AuthenticatedUser = Depends(require_roles(["Admin", "Operator"])),
+) -> ScanStopResponse:
+    """Request cancellation of the latest running scan for a monitored site."""
+    site = db.execute(
+        select(MonitoredSite).where(MonitoredSite.id == site_id)
+    ).scalar_one_or_none()
+    if site is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"MonitoredSite {site_id} not found.",
+        )
+
+    try:
+        scan = request_site_scan_stop(db, site_id)
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Nessuna scansione in corso per questo sito.",
+        ) from exc
+
+    return ScanStopResponse(
+        scan_id=scan.id,
+        site_id=scan.site_id,
+        status=scan.status,
+        message="Richiesta di interruzione scansione inviata.",
     )

@@ -152,7 +152,10 @@ class ScanExecution(Base):
     )  # scheduler | manual | api
     status: Mapped[str] = mapped_column(
         String(32), nullable=False, default="RUNNING"
-    )  # RUNNING | COMPLETED | FAILED
+    )  # RUNNING | COMPLETED | FAILED | CANCELLED
+    cancel_requested: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False
+    )
     overall_verdict: Mapped[str] = mapped_column(
         String(32), nullable=False, default="CLEAN"
     )  # CLEAN | WARNING | ALERT

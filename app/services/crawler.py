@@ -7,6 +7,7 @@ import random
 import re
 import xml.etree.ElementTree as ET
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
@@ -298,6 +299,7 @@ async def discover_site_pages(
     max_pages: int,
     crawl_depth: int,
     reference_language: str = DEFAULT_STATIC_LANGUAGE,
+    should_stop: Callable[[], bool] | None = None,
 ) -> list[str]:
     """Discover internal pages up to crawl_depth and max_pages via <a href> and /sitemap.xml."""
     normalized_root = normalize_url(root_url)
@@ -327,6 +329,8 @@ async def discover_site_pages(
 
     try:
         while queue and len(ordered_pages) < max_pages:
+            if should_stop is not None and should_stop():
+                break
             current_url, depth = queue.popleft()
             if current_url in visited:
                 continue
@@ -468,6 +472,7 @@ async def crawl_site(
     max_pages: int,
     crawl_depth: int,
     languages: list[str],
+    should_stop: Callable[[], bool] | None = None,
 ) -> list[CrawledPageArtifact]:
     """Discover pages using the static reference locale and capture all (page_url, language) pairs."""
     results: list[CrawledPageArtifact] = []
@@ -485,12 +490,15 @@ async def crawl_site(
                 max_pages=max_pages,
                 crawl_depth=crawl_depth,
                 reference_language=ref_lang,
+                should_stop=should_stop,
             )
             if not discovered_pages:
                 discovered_pages = [normalize_url(root_url)]
 
             for page_url in discovered_pages:
                 for lang in languages:
+                    if should_stop is not None and should_stop():
+                        break
                     artifact = await capture_page_for_language(
                         browser=browser,
                         site_id=site_id,
@@ -500,6 +508,8 @@ async def crawl_site(
                     )
                     results.append(artifact)
                     await asyncio.sleep(0.1)
+                if should_stop is not None and should_stop():
+                    break
         finally:
             await browser.close()
 

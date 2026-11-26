@@ -1,10 +1,17 @@
-# OGS Web Integrity Sentinel (v2.1.0)
+# OGS Web Integrity Sentinel (v2.3.0)
 
 Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale multi-lingua e verifica semantica contestuale tramite LLM per i portali web e le piattaforme operative dell'**OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)**.
 
 ---
 
-## Novità della Versione 2.1.0 (Schema DB v4)
+## Novità della Versione 2.3.0 (Schema DB v5)
+
+- Gli errori Entra ID `access_denied` e `AADSTS50105` per l'assegnazione applicativa reindirizzano alla pagina di login con il messaggio di accesso negato.
+- Una riga già approvata manualmente non può essere approvata una seconda volta; il controllo è applicato sia nella console che nell'API.
+- Il dettaglio di una scansione `RUNNING` consente di interrompere esattamente quella scansione tramite `POST /api/v1/scans/{scan_id}/stop`, riservato ad Admin e Operator.
+- Lo schema database rimane alla revisione **v5**, senza nuove migrazioni.
+
+### Funzionalità delle versioni precedenti
 
 1. **Catalogo Completo Coppie Lingua-Stato BCP-47 (`app/core/locales.py`)**
    - Oltre 160 coppie lingua-stato internazionali standard CLDR (`ll-CC`, es. `en-US`, `it-IT`, `fr-FR`, `de-DE`, `es-ES`, `ja-JP`, `zh-CN`, `ar-SA`, ecc.) riconosciute nativamente da Chromium/Playwright.
@@ -23,6 +30,19 @@ Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale
 4. **Console Web Aggiornata (`v2.1.0`)**
    - Modale sito con filtro rapido e menu a tendina per la **Lingua-Stato Statica di Riferimento** (default `en-US`) e selettore numerico per il **Numero di Lingue Randomiche** (default `2`).
    - Vista dettaglio scansione con badge distintivi per lingua di riferimento e lingue randomiche, confronto visivo side-by-side rispetto allo screenshot della baseline statica e abilitazione del pulsante **"Approva come Nuova Baseline"** esclusivamente sulla lingua statica del sito.
+
+5. **Ruoli Applicativi Microsoft Entra ID Obbligatori**
+   - Solo gli account istituzionali con almeno un ruolo applicativo esplicito tra `Admin`, `Operator` e `Viewer` possono accedere alla console e alle API. Ruoli assenti o non validi vengono rifiutati senza assegnazioni automatiche; restano invariati l'accesso `X-API-Key` e il bypass locale di sviluppo.
+   - Il callback OIDC reindirizza gli account senza ruolo a `/?auth_error=unauthorized_role` e la console mostra il motivo del rifiuto.
+
+6. **Approvazione Baseline Vincolata alle Variazioni**
+   - La baseline iniziale non può essere riapprovata dalla schermata di dettaglio e l'approvazione è consentita solo per risultati della lingua statica con differenze testuali, euristiche o visive effettive.
+   - La regola è applicata sia nell'interfaccia sia nell'endpoint REST di approvazione.
+
+7. **Interruzione Cooperativa delle Scansioni (`v4 -> v5`)**
+   - La revisione `TARGET_SCHEMA_VERSION = 5` aggiunge `scan_executions.cancel_requested` con migrazione incrementale e rollback.
+   - Gli operatori possono interrompere una scansione `RUNNING` dalla dashboard o dallo storico; l'avvio duplicato sullo stesso sito viene rifiutato. Crawler e analisi rispettano la richiesta in modo cooperativo e registrano lo stato `CANCELLED`.
+   - All'avvio, le scansioni rimaste `RUNNING` da un precedente processo vengono marcate `FAILED`.
 
 ---
 
