@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import smtplib
+from datetime import UTC, datetime
 from email.message import EmailMessage
 from email.utils import formataddr
 from html import escape
@@ -21,6 +22,40 @@ def filter_discrepant_page_results(page_results: list[ScanPageResult]) -> list[S
     ]
 
 
+def _normalize_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _format_utc_timestamp(value: datetime | None) -> str:
+    return _normalize_utc(value).strftime("%d/%m/%Y %H:%M:%S UTC") if value is not None else "—"
+
+
+def _format_scan_duration(started_at: datetime | None, finished_at: datetime | None) -> str:
+    if started_at is None or finished_at is None:
+        return "—"
+    seconds = max(0, int(round((_normalize_utc(finished_at) - _normalize_utc(started_at)).total_seconds())))
+    if seconds < 60:
+        return f"{seconds}s"
+    mins, secs = divmod(seconds, 60)
+    if seconds < 3600:
+        return f"{mins}m {secs}s"
+    hours, mins = divmod(mins, 60)
+    return f"{hours}h {mins:02d}m {secs:02d}s"
+
+
+def _verdict_badge_style(verdict: str) -> str:
+    colors = {
+        "ALERT": ("#fef2f2", "#991b1b", "#fecaca"),
+        "DEFACED": ("#fef2f2", "#991b1b", "#fecaca"),
+        "WARNING": ("#fffbeb", "#92400e", "#fde68a"),
+        "SUSPICIOUS": ("#fffbeb", "#92400e", "#fde68a"),
+        "CLEAN": ("#f0fdf4", "#166534", "#bbf7d0"),
+        "COHERENT": ("#f0fdf4", "#166534", "#bbf7d0"),
+    }
+    background, color, border = colors.get(verdict, ("#f8fafc", "#334155", "#cbd5e1"))
+    return f"background-color:{background};color:{color};border:1px solid {border};padding:2px 6px;border-radius:4px;"
+
+
 def build_scan_notification_email(
     site: MonitoredSite,
     scan: ScanExecution,
@@ -30,48 +65,93 @@ def build_scan_notification_email(
     cfg = settings or get_settings()
     subject = f"Esito scansione {scan.overall_verdict} - {site.name} - {len(discrepant_results)} pagine con difformità"
     detail_url = f"{cfg.APP_PUBLIC_BASE_URL.rstrip('/')}/?site_id={site.id}&scan_id={scan.id}"
+    languages = ", ".join(
+        f"{language} (Riferimento)" if language == site.static_language else language
+        for language in (scan.languages_used or [])
+    )
     summary = [
-        ("ID Scansione", f"#{scan.id}"),
+        ("ID", f"#{scan.id}"),
         ("Portale", f"{site.name} — {site.root_url}"),
-        ("Data/Ora Avvio", str(scan.started_at)),
-        ("Data/Ora Fine", str(scan.finished_at) if scan.finished_at else "—"),
-        ("Origine/Trigger", scan.triggered_by),
-        ("Lingue Analizzate", ", ".join(scan.languages_used or [])),
-        ("Pagine Scansionate", str(scan.pages_scanned)),
+        ("Esito", scan.overall_verdict),
         ("Stato", scan.status),
-        ("Esito Complessivo", scan.overall_verdict),
-        ("Link dettaglio scansione", detail_url),
+        ("Trigger", scan.triggered_by),
+        ("Lingue Estratte", languages or "—"),
+        ("Pagine", str(scan.pages_scanned)),
+        ("Avvio", _format_utc_timestamp(scan.started_at)),
+        ("Fine", _format_utc_timestamp(scan.finished_at)),
+        ("Durata", _format_scan_duration(scan.started_at, scan.finished_at)),
     ]
-    pages = []
-    for res in discrepant_results:
-        language_type = "statica di riferimento" if res.language == site.static_language else "randomica"
-        pages.append([
-            ("URL Pagina", res.page_url),
-            ("Lingua", f"{res.language} ({language_type})"),
-            ("HTTP Status", str(res.http_status) if res.http_status is not None else "—"),
-            ("Diff Testuale", f"{res.diff_ratio}%"),
-            ("Distanza Visiva pHash", str(res.visual_diff_distance) if res.visual_diff_distance is not None else "—"),
-            ("Verdetto LLM", res.llm_verdict or "—"),
-            ("Risk Score", str(res.llm_risk_score) if res.llm_risk_score is not None else "—"),
-            ("Motivazione LLM", res.llm_reasoning or "—"),
-            ("Anomalie", ", ".join(str(item) for item in (res.llm_anomalies or [])) or "—"),
-        ])
     text_body = "Riepilogo Scansione\n" + "\n".join(f"{key}: {value}" for key, value in summary)
-    text_body += "\n\nElenco Pagine con Difformità"
-    for page in pages:
-        text_body += "\n\n" + "\n".join(f"{key}: {value}" for key, value in page)
-    summary_html = "".join(
-        f"<li><strong>{escape(key)}:</strong> "
-        + (f'<a href="{escape(detail_url, quote=True)}">{escape(detail_url)}</a>'
-           if key == "Link dettaglio scansione" else escape(str(value)))
-        + "</li>"
-        for key, value in summary
+    text_body += f"\nLink dettaglio scansione: {detail_url}\n\nElenco Pagine con Difformità"
+
+    cell_style = "border:1px solid #cbd5e1;padding:8px;vertical-align:top;text-align:left;"
+    summary_headers = [key for key, _ in summary] + ["Dettaglio"]
+    page_headers = [
+        "URL Pagina", "Lingua / Ruolo", "HTTP", "Diff % / pHash",
+        "Verdetto LLM", "Risk Score", "Motivazione LLM & Anomalie",
+    ]
+
+    def header_row(headers: list[str]) -> str:
+        return "<tr>" + "".join(
+            f'<th style="{cell_style}background-color:#f1f5f9;">{escape(header)}</th>'
+            for header in headers
+        ) + "</tr>"
+
+    summary_cells = [escape(str(value)) for _, value in summary]
+    summary_cells[2] = (
+        f'<span style="{_verdict_badge_style(scan.overall_verdict)}">'
+        f"{escape(str(scan.overall_verdict))}</span>"
     )
-    pages_html = "".join(
-        "<ul>" + "".join(f"<li><strong>{escape(key)}:</strong> {escape(str(value))}</li>" for key, value in page) + "</ul>"
-        for page in pages
+    summary_cells[5] = ", ".join(
+        f"<strong>{escape(language)} (Riferimento)</strong>" if language == site.static_language else escape(language)
+        for language in (scan.languages_used or [])
+    ) or "—"
+    summary_cells.append(
+        f'<a href="{escape(detail_url, quote=True)}" target="_blank" rel="noopener noreferrer">'
+        f"Apri Dettaglio Scansione #{escape(str(scan.id))}</a><br>{escape(detail_url)}"
     )
-    html_body = f"<html><body><h2>Riepilogo Scansione</h2><ul>{summary_html}</ul><h2>Elenco Pagine con Difformità</h2>{pages_html}</body></html>"
+    summary_row = "<tr>" + "".join(f'<td style="{cell_style}">{cell}</td>' for cell in summary_cells) + "</tr>"
+    page_rows = []
+    for res in discrepant_results:
+        language_type = (
+            "Riferimento" if res.language == site.static_language
+            else f"Random vs {getattr(res, 'compared_baseline_language', None) or site.static_language}"
+        )
+        diff = f"{float(res.diff_ratio or 0.0):.2f}%"
+        if res.visual_diff_distance is not None:
+            diff += f" (pHash: {res.visual_diff_distance})"
+        anomalies = [str(item) for item in (res.llm_anomalies or [])]
+        reasoning = res.llm_reasoning or ""
+        fields = [
+            ("URL Pagina", res.page_url),
+            ("Lingua / Ruolo", f"{res.language} ({language_type})"),
+            ("HTTP", str(res.http_status) if res.http_status is not None else "—"),
+            ("Diff % / pHash", diff),
+            ("Verdetto LLM", res.llm_verdict or "Non invocato (invariato)"),
+            ("Risk Score", f"{res.llm_risk_score} / 100" if res.llm_risk_score is not None else "—"),
+            ("Motivazione LLM & Anomalie", "; ".join([reasoning] + anomalies).strip("; ") or "—"),
+        ]
+        text_body += "\n\n" + "\n".join(f"{key}: {value}" for key, value in fields)
+        cells = [escape(str(value)) for _, value in fields[:-1]]
+        details = f"<div>{escape(reasoning)}</div>" if reasoning else ""
+        if anomalies:
+            details += "<ul>" + "".join(f"<li>{escape(item)}</li>" for item in anomalies) + "</ul>"
+        cells.append(details or "—")
+        page_rows.append("<tr>" + "".join(f'<td style="{cell_style}">{cell}</td>' for cell in cells) + "</tr>")
+    if not page_rows:
+        page_rows.append(f'<tr><td colspan="7" style="{cell_style}">Nessuna pagina con difformità rilevata.</td></tr>')
+        text_body += "\nNessuna pagina con difformità rilevata."
+    table_style = "border-collapse:collapse;width:100%;font-size:12px;"
+    html_body = (
+        '<!DOCTYPE html><html lang="it"><head><meta charset="utf-8"></head>'
+        '<body style="font-family:Arial,sans-serif;color:#1e293b;">'
+        '<h2>Riepilogo Scansione</h2><div style="overflow-x:auto;">'
+        f'<table data-section="scan-summary" style="{table_style}"><thead>{header_row(summary_headers)}</thead>'
+        f"<tbody>{summary_row}</tbody></table></div>"
+        '<h2>Elenco Pagine con Difformità</h2><div style="overflow-x:auto;">'
+        f'<table data-section="discrepant-pages" style="{table_style}"><thead>{header_row(page_headers)}</thead>'
+        f"<tbody>{''.join(page_rows)}</tbody></table></div></body></html>"
+    )
     return subject, text_body, html_body
 
 

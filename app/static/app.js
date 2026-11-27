@@ -1,5 +1,5 @@
 /**
- * OGS Web Integrity Sentinel (v2.7.0) - Alpine.js SPA Controller
+ * OGS Web Integrity Sentinel (v2.7.1) - Alpine.js SPA Controller
  * Consumes exclusively /api/v1/* endpoints.
  */
 function sentinelApp() {
@@ -378,7 +378,12 @@ function sentinelApp() {
           const id = this.pendingPreviewScanIds.shift();
           if (this.hasShownEmailPreview(id)) continue;
           try {
-            this.emailPreview = await this.apiFetch(`/api/v1/scans/${id}/notification-preview`);
+            const preview = await this.apiFetch(`/api/v1/scans/${id}/notification-preview`);
+            if (!preview || typeof preview.html_body !== "string" || preview.html_body.trim().length === 0) {
+              this.notify(`Anteprima HTML non disponibile per la scansione #${id}.`, "error");
+              continue;
+            }
+            this.emailPreview = preview;
             this.emailPreviewModalOpen = true;
             this.markEmailPreviewShown(id);
             break;

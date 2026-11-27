@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -387,6 +388,7 @@ def test_schema_migrations_v1_to_v8_and_downgrade(tmp_path: Path) -> None:
         }
 
     assert run_migrations(v1_engine) == 8
+    assert downgrade_migrations(v1_engine, target_version=1) == 1
     assert downgrade_migrations(v1_engine, target_version=1) == 1
     assert get_current_schema_version(v1_engine) == 1
     with v1_engine.connect() as conn:
@@ -906,14 +908,14 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
     test_settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Health check includes version 2.7.0
+    # Health check includes version 2.7.1
     health_resp = client.get("/health")
     assert health_resp.status_code == 200
-    assert health_resp.json()["version"] == "2.7.0"
+    assert health_resp.json()["version"] == "2.7.1"
 
     index_resp = client.get("/")
     assert index_resp.status_code == 200
-    assert "/static/app.js?v=2.7.0" in index_resp.text
+    assert "/static/app.js?v=2.7.1" in index_resp.text
 
     # GET /api/v1/sites/languages returns full catalog (must not collide with /{site_id})
     langs_resp = client.get("/api/v1/sites/languages")
@@ -1375,11 +1377,12 @@ def test_notification_email_content_and_smtp(
     assert str(message["To"]) == "soc@ogs.it"
     plain = message.get_body(preferencelist=("plain",)).get_content()
     html = message.get_body(preferencelist=("html",)).get_content()
-    for token in ["#42", "Portale <OGS>", "https://ogs.it", str(scan.started_at), str(scan.finished_at),
-                  "manual", "it-IT, en-US", "3", "COMPLETED", verdict,
+    for token in ["#42", "Portale <OGS>", "https://ogs.it", email_notifier._format_utc_timestamp(scan.started_at),
+                  email_notifier._format_utc_timestamp(scan.finished_at),
+                  "manual", "it-IT (Riferimento), en-US", "3", "COMPLETED", verdict,
                   "https://sentinel.ogs.it/?site_id=3&scan_id=42", "https://ogs.it/anomaly",
-                  "https://ogs.it/heuristic", "en-US (randomica)", "it-IT (statica di riferimento)",
-                  "503", "12.5%", "8", "90", "<script>bad</script>", "malware"]:
+                  "https://ogs.it/heuristic", "en-US (Random vs it-IT)", "it-IT (Riferimento)",
+                  "503", "12.50%", "8", "90", "<script>bad</script>", "malware"]:
         assert token in plain
     assert "/clean" not in plain and "/coherent" not in plain
     assert "&lt;script&gt;bad&lt;/script&gt;" in html and "<script>bad</script>" not in html
@@ -1525,8 +1528,12 @@ def test_notification_preview_markup_and_site_field_order(client: TestClient) ->
     assert modal is not None
     assert [button.get_text(strip=True) for button in modal.find_all("button")] == ["Chiudi"]
     assert not modal.find(attrs={"@click.away": True}) and not modal.find(attrs={"@click.self": True})
-    iframe = modal.find("iframe")
+    template = modal.find("template", attrs={"x-if": "emailPreview && emailPreview.html_body"})
+    assert template is not None
+    iframe = template.find("iframe")
     assert iframe is not None and iframe.has_attr("sandbox") and iframe["sandbox"] in ("", [])
+    assert iframe.get(":srcdoc") == "emailPreview.html_body"
+    assert modal.find("template", attrs={"x-if": "!emailPreview || !emailPreview.html_body"})
 
 
 def test_development_notification_without_recipients_does_not_create_preview(
@@ -1612,9 +1619,113 @@ def test_development_preview_persisted_atomically_and_exposed_by_api(
         assert overall in preview["subject"] and "Preview portal" in preview["subject"]
         assert "https://preview.ogs.it/page" in preview["html_body"]
         assert f"site_id={site_id}&amp;scan_id={scan_id}" in preview["html_body"]
+        preview_html = BeautifulSoup(preview["html_body"], "html.parser")
+        assert preview_html.select_one('table[data-section="scan-summary"] tbody')
+        assert len(preview_html.select('table[data-section="discrepant-pages"] tbody tr')) == 1
         assert preview["html_body"] == completed.notification_preview_html
     else:
         assert response.status_code == 404
     assert client.get("/api/v1/scans/999999/notification-preview").status_code == 404
     test_settings.DEV_AUTH_BYPASS = False
     assert client.get(f"/api/v1/scans/{scan_id}/notification-preview").status_code == 401
+
+
+@pytest.mark.parametrize("body", [None, "", " \n\t "])
+def test_empty_notification_preview_is_not_available(
+    body: str | None, client: TestClient, db_session: Session,
+) -> None:
+    site = MonitoredSite(name="Empty preview", root_url="https://empty-preview.ogs.it")
+    db_session.add(site)
+    db_session.flush()
+    scan = ScanExecution(site_id=site.id, status="COMPLETED", notification_preview_html=body)
+    db_session.add(scan)
+    db_session.commit()
+    assert client.get(f"/api/v1/scans/{scan.id}/notification-preview").status_code == 404
+    assert not client.get(f"/api/v1/scans/{scan.id}").json()["has_notification_preview"]
+    assert not client.get(f"/api/v1/sites/{site.id}/scans").json()["items"][0]["has_notification_preview"]
+
+
+def test_notification_tables_are_complete_escaped_and_filter_discrepancies(
+    test_settings: Settings, client: TestClient, db_session: Session,
+) -> None:
+    site = MonitoredSite(id=3, name="OGS <portal>", root_url="https://ogs.it", static_language="it-IT")
+    start = datetime(2026, 11, 27, 12, 0)
+    scan = ScanExecution(
+        id=42, site_id=3, status="COMPLETED", overall_verdict="ALERT", triggered_by="manual",
+        languages_used=["it-IT", "en-US"], pages_scanned=3, started_at=start,
+        finished_at=datetime(2026, 11, 27, 14, 2, 15, tzinfo=timezone(timedelta(hours=2))),
+    )
+    anomalous = ScanPageResult(
+        page_url="https://ogs.it/diff", language="en-US", http_status=503,
+        heuristic_changed=True, diff_ratio=12.5, visual_diff_distance=0,
+        llm_verdict="DEFACED", llm_risk_score=0, llm_reasoning="<script>alert(1)</script>",
+        llm_anomalies=["<img src=x>"],
+    )
+    heuristic = ScanPageResult(
+        page_url="https://ogs.it/heuristic", language="it-IT", heuristic_changed=True,
+    )
+    clean = ScanPageResult(page_url="https://ogs.it/clean", language="it-IT", heuristic_changed=False)
+    coherent = ScanPageResult(page_url="https://ogs.it/coherent", language="it-IT", heuristic_changed=True, llm_verdict="COHERENT")
+    results = email_notifier.filter_discrepant_page_results([anomalous, clean, coherent, heuristic])
+    subject, plain, html = email_notifier.build_scan_notification_email(site, scan, results, test_settings)
+    assert subject == "Esito scansione ALERT - OGS <portal> - 2 pagine con difformità"
+    assert html.startswith('<!DOCTYPE html><html lang="it">')
+    soup = BeautifulSoup(html, "html.parser")
+    summary = soup.select_one('table[data-section="scan-summary"]')
+    pages = soup.select_one('table[data-section="discrepant-pages"]')
+    assert summary is not None and pages is not None
+    assert [th.get_text(" ", strip=True) for th in summary.select("thead th")] == [
+        "ID", "Portale", "Esito", "Stato", "Trigger", "Lingue Estratte",
+        "Pagine", "Avvio", "Fine", "Durata", "Dettaglio",
+    ]
+    assert [th.get_text(" ", strip=True) for th in pages.select("thead th")] == [
+        "URL Pagina", "Lingua / Ruolo", "HTTP", "Diff % / pHash", "Verdetto LLM",
+        "Risk Score", "Motivazione LLM & Anomalie",
+    ]
+    summary_text = summary.get_text(" ", strip=True)
+    reference = summary.find("strong")
+    assert reference is not None and reference.get_text(strip=True) == "it-IT (Riferimento)"
+    for token in ("#42", "OGS <portal>", "https://ogs.it", "ALERT", "COMPLETED", "manual",
+                  "it-IT", "Riferimento", "en-US", "3", "27/11/2026 12:00:00 UTC",
+                  "27/11/2026 12:02:15 UTC", "2m 15s"):
+        assert token in summary_text
+    link = summary.find("a")
+    assert link is not None and link["href"].endswith("/?site_id=3&scan_id=42")
+    assert link["target"] == "_blank" and link.get("rel") == ["noopener", "noreferrer"]
+    assert link["href"] in summary_text
+    rows = pages.select("tbody tr")
+    assert len(rows) == 2
+    row_text = [row.get_text(" ", strip=True) for row in rows]
+    for token in ("https://ogs.it/diff", "en-US (Random vs it-IT)", "503", "12.50%",
+                  "pHash: 0", "DEFACED", "0 / 100", "<script>alert(1)</script>", "<img src=x>"):
+        assert token in row_text[0]
+    assert "it-IT (Riferimento)" in row_text[1]
+    assert "0.00%" in row_text[1] and "Non invocato (invariato)" in row_text[1]
+    assert "/clean" not in html and "/coherent" not in html
+    assert soup.find("script") is None and soup.find("img") is None
+    assert "2m 15s" in plain and "Link dettaglio scansione" in plain
+    assert "en-US (Random vs it-IT)" in plain
+    scan.notification_preview_html = html
+    db_session.add_all([site, scan])
+    db_session.commit()
+    response = client.get("/api/v1/scans/42/notification-preview")
+    assert response.status_code == 200 and response.json()["html_body"].strip() == html
+    assert "/clean" not in response.json()["html_body"] and "/coherent" not in response.json()["html_body"]
+
+    _, _, empty_html = email_notifier.build_scan_notification_email(site, scan, [], test_settings)
+    empty_table = BeautifulSoup(empty_html, "html.parser").select_one('table[data-section="discrepant-pages"] tbody')
+    assert empty_table is not None and "Nessuna pagina con difformità rilevata." in empty_table.get_text()
+
+
+@pytest.mark.parametrize(
+    "start,finish,expected",
+    [
+        (None, datetime(2026, 1, 1), "—"),
+        (datetime(2026, 1, 1), None, "—"),
+        (datetime(2026, 1, 1), datetime(2026, 1, 1, 0, 0, 59, 600000, tzinfo=UTC), "1m 0s"),
+        (datetime(2026, 1, 1), datetime(2026, 1, 1, 1, 5, 10), "1h 05m 10s"),
+        (datetime(2026, 1, 1), datetime(2025, 12, 31, 23, 59), "0s"),
+    ],
+)
+def test_notification_duration_formats(start: datetime | None, finish: datetime | None, expected: str) -> None:
+    assert email_notifier._format_scan_duration(start, finish) == expected

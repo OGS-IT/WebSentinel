@@ -1079,7 +1079,14 @@
           <div><span class="font-semibold text-slate-700">Destinatari:</span> <span class="text-slate-600 font-mono" x-text="(emailPreview?.recipients || []).join(', ')"></span></div>
           <div><span class="font-semibold text-slate-700">Oggetto:</span> <span class="text-slate-900 font-medium" x-text="emailPreview?.subject"></span></div>
         </div>
-        <iframe title="Anteprima HTML Notifica Email" :srcdoc="emailPreview?.html_body || ''" sandbox="" class="w-full h-[460px] rounded-lg border border-slate-200 bg-white"></iframe>
+        <template x-if="emailPreview && emailPreview.html_body">
+          <iframe title="Anteprima HTML Notifica Email" :srcdoc="emailPreview.html_body" sandbox="" class="w-full h-[460px] rounded-lg border border-slate-200 bg-white"></iframe>
+        </template>
+        <template x-if="!emailPreview || !emailPreview.html_body">
+          <div class="w-full rounded-lg border border-amber-200 bg-amber-50 px-4 py-6 text-center text-xs text-amber-900">
+            Contenuto HTML dell'anteprima non disponibile per questa scansione.
+          </div>
+        </template>
         <div class="pt-4 border-t border-slate-200 flex items-center justify-end">
           <button type="button" @click="closeEmailPreviewModal()" class="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold shadow-sm transition">Chiudi</button>
         </div>
@@ -1087,6 +1094,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=2.7.0"></script>
+  <script src="/static/app.js?v=2.7.1"></script>
 </body>
 </html>

@@ -80,7 +80,7 @@ def list_site_scans(
         total=total,
         items=[
             ScanSummaryResponse.model_validate(s).model_copy(
-                update={"has_notification_preview": bool(s.notification_preview_html)}
+                update={"has_notification_preview": bool(s.notification_preview_html and s.notification_preview_html.strip())}
             )
             for s in scans
         ],
@@ -183,7 +183,7 @@ def get_scan_detail(
         started_at=scan.started_at,
         finished_at=scan.finished_at,
         error_message=scan.error_message,
-        has_notification_preview=bool(scan.notification_preview_html),
+        has_notification_preview=bool(scan.notification_preview_html and scan.notification_preview_html.strip()),
         page_results=enriched_results,
     )
 
@@ -197,7 +197,7 @@ def get_notification_preview(
     scan = db.get(ScanExecution, scan_id)
     if scan is None:
         raise HTTPException(status_code=404, detail=f"ScanExecution {scan_id} not found.")
-    if not scan.notification_preview_html:
+    if not scan.notification_preview_html or not scan.notification_preview_html.strip():
         raise HTTPException(status_code=404, detail="Nessuna anteprima email disponibile per questa scansione.")
     site = db.get(MonitoredSite, scan.site_id)
     if site is None:
