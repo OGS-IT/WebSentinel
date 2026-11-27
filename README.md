@@ -1,10 +1,16 @@
-# OGS Web Integrity Sentinel (v2.3.0)
+# OGS Web Integrity Sentinel (v2.4.0)
 
 Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale multi-lingua e verifica semantica contestuale tramite LLM per i portali web e le piattaforme operative dell'**OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)**.
 
 ---
 
-## Novità della Versione 2.3.0 (Schema DB v5)
+## Novità della Versione 2.4.0 (Schema DB v6)
+
+- Ogni sito può configurare fino a 100 pagine fisse, espresse come URL interne o percorsi relativi: vengono normalizzate, deduplicate e controllate a ogni scansione.
+- `max_pages` indica il numero di pagine aggiuntive campionate casualmente tramite crawling, escluse le pagine fisse. Con valore `0` vengono verificate solo le pagine fisse; se non sono configurate, viene verificata l'URL radice.
+- La migrazione incrementale `v5 -> v6` aggiunge `fixed_pages` con backfill a lista vuota; è disponibile il rollback `v6 -> v5`.
+
+### Funzionalità delle versioni precedenti
 
 - Gli errori Entra ID `access_denied` e `AADSTS50105` per l'assegnazione applicativa reindirizzano alla pagina di login con il messaggio di accesso negato.
 - Una riga già approvata manualmente non può essere approvata una seconda volta; il controllo è applicato sia nella console che nell'API.

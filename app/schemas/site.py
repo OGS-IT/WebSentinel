@@ -2,13 +2,14 @@
 
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.core.locales import (
     DEFAULT_RANDOM_LANGUAGES_COUNT,
     DEFAULT_STATIC_LANGUAGE,
     is_supported_locale,
 )
+from app.services.crawler import normalize_fixed_pages
 
 
 class LocaleOption(BaseModel):
@@ -33,7 +34,8 @@ class SiteBase(BaseModel):
     evaluate_random_languages_with_llm: bool = Field(default=True)
     is_active: bool = Field(default=True)
     scan_interval_minutes: int = Field(default=60, ge=5, le=10080)
-    max_pages: int = Field(default=15, ge=1, le=200)
+    max_pages: int = Field(default=15, ge=0, le=200)
+    fixed_pages: list[str] = Field(default_factory=list, max_length=100)
     crawl_depth: int = Field(default=2, ge=0, le=5)
     diff_threshold: float = Field(default=2.0, ge=0.0, le=100.0)
 
@@ -53,6 +55,11 @@ class SiteBase(BaseModel):
             raise ValueError(f"Unsupported BCP-47 locale code: '{value}'")
         return cleaned
 
+    @model_validator(mode="after")
+    def validate_fixed_pages(self) -> "SiteBase":
+        self.fixed_pages = normalize_fixed_pages(self.root_url, self.fixed_pages)
+        return self
+
 
 class SiteCreate(SiteBase):
     """Payload to register a new institutional site."""
@@ -69,7 +76,8 @@ class SiteUpdate(BaseModel):
     evaluate_random_languages_with_llm: bool | None = None
     is_active: bool | None = None
     scan_interval_minutes: int | None = Field(default=None, ge=5, le=10080)
-    max_pages: int | None = Field(default=None, ge=1, le=200)
+    max_pages: int | None = Field(default=None, ge=0, le=200)
+    fixed_pages: list[str] | None = Field(default=None, max_length=100)
     crawl_depth: int | None = Field(default=None, ge=0, le=5)
     diff_threshold: float | None = Field(default=None, ge=0.0, le=100.0)
 

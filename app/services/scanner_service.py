@@ -186,6 +186,7 @@ async def execute_scan_background(scan_id: int) -> None:
             crawl_depth=site.crawl_depth,
             languages=languages,
             should_stop=lambda: is_scan_cancellation_requested(db, scan.id),
+            fixed_pages=list(site.fixed_pages or []),
         )
         if cancel_if_requested():
             return

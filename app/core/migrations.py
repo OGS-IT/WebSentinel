@@ -15,7 +15,7 @@ from app.models.domain import SchemaVersion, utcnow
 
 logger = logging.getLogger(__name__)
 
-TARGET_SCHEMA_VERSION: int = 5
+TARGET_SCHEMA_VERSION: int = 6
 BASELINE_V1_DESCRIPTION: str = "Baseline v1.0.0 schema"
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -331,6 +331,37 @@ def _downgrade_v5_to_v4(conn: Connection, inspector: Inspector) -> None:
         conn.execute(text("DELETE FROM schema_versions WHERE version = :ver"), {"ver": 5})
 
 
+def _upgrade_v5_to_v6(conn: Connection, inspector: Inspector) -> None:
+    """Add and backfill the fixed-page list for monitored sites."""
+    _ = inspector
+    add_column(
+        conn=conn,
+        table_name="monitored_sites",
+        column_name="fixed_pages",
+        mysql_definition="JSON NULL",
+        sqlite_definition="TEXT NOT NULL DEFAULT '[]'",
+    )
+    if table_exists(conn, "monitored_sites"):
+        if conn.dialect.name in {"mysql", "mariadb"}:
+            conn.execute(text("UPDATE monitored_sites SET fixed_pages = '[]' WHERE fixed_pages IS NULL"))
+            modify_column(conn, "monitored_sites", "fixed_pages", "JSON NOT NULL")
+        else:
+            conn.execute(
+                text(
+                    "UPDATE monitored_sites SET fixed_pages = '[]' "
+                    "WHERE fixed_pages IS NULL OR TRIM(fixed_pages) = ''"
+                )
+            )
+
+
+def _downgrade_v6_to_v5(conn: Connection, inspector: Inspector) -> None:
+    """Drop the fixed-page list and remove the v6 revision."""
+    _ = inspector
+    drop_column(conn, "monitored_sites", "fixed_pages")
+    if table_exists(conn, "schema_versions"):
+        conn.execute(text("DELETE FROM schema_versions WHERE version = :ver"), {"ver": 6})
+
+
 MIGRATIONS: list[MigrationRevision] = [
     MigrationRevision(
         version=2,
@@ -355,6 +386,12 @@ MIGRATIONS: list[MigrationRevision] = [
         description="Add cooperative scan cancellation flag to scan_executions",
         upgrade=_upgrade_v4_to_v5,
         downgrade=_downgrade_v5_to_v4,
+    ),
+    MigrationRevision(
+        version=6,
+        description="Add fixed_pages JSON list to monitored_sites",
+        upgrade=_upgrade_v5_to_v6,
+        downgrade=_downgrade_v6_to_v5,
     ),
 ]
 

@@ -1,5 +1,5 @@
 /**
- * OGS Web Integrity Sentinel (v2.3.0) - Alpine.js SPA Controller
+ * OGS Web Integrity Sentinel (v2.4.0) - Alpine.js SPA Controller
  * Consumes exclusively /api/v1/* endpoints.
  */
 function sentinelApp() {
@@ -54,6 +54,7 @@ function sentinelApp() {
       is_active: true,
       scan_interval_minutes: 60,
       max_pages: 15,
+      fixed_pages_text: "",
       crawl_depth: 2,
       diff_threshold: 2.0,
     },
@@ -96,6 +97,12 @@ function sentinelApp() {
 
     get activeSitesCount() {
       return this.sites.filter((s) => s.is_active).length;
+    },
+
+    get parsedFixedPagesCount() {
+      return String(this.siteForm.fixed_pages_text || "")
+        .split(/\r?\n/)
+        .filter((line) => line.trim().length > 0).length;
     },
 
     get openAlertsCount() {
@@ -314,6 +321,7 @@ function sentinelApp() {
               : true,
           scan_interval_minutes: Number(site.scan_interval_minutes ?? 60),
           max_pages: Number(site.max_pages ?? 15),
+          fixed_pages_text: Array.isArray(site.fixed_pages) ? site.fixed_pages.join("\n") : "",
           crawl_depth: Number(site.crawl_depth ?? 2),
           diff_threshold: Number(site.diff_threshold ?? 2.0),
         });
@@ -339,6 +347,7 @@ function sentinelApp() {
               is_active: Boolean(freshSite.is_active),
               scan_interval_minutes: Number(freshSite.scan_interval_minutes ?? 60),
               max_pages: Number(freshSite.max_pages ?? 15),
+              fixed_pages_text: Array.isArray(freshSite.fixed_pages) ? freshSite.fixed_pages.join("\n") : "",
               crawl_depth: Number(freshSite.crawl_depth ?? 2),
               diff_threshold: Number(freshSite.diff_threshold ?? 2.0),
             });
@@ -365,6 +374,7 @@ function sentinelApp() {
           is_active: true,
           scan_interval_minutes: 60,
           max_pages: 15,
+          fixed_pages_text: "",
           crawl_depth: 2,
           diff_threshold: 2.0,
         });
@@ -386,6 +396,10 @@ function sentinelApp() {
         is_active: Boolean(this.siteForm.is_active),
         scan_interval_minutes: Number(this.siteForm.scan_interval_minutes),
         max_pages: Number(this.siteForm.max_pages),
+        fixed_pages: String(this.siteForm.fixed_pages_text || "")
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0),
         crawl_depth: Number(this.siteForm.crawl_depth),
         diff_threshold: Number(this.siteForm.diff_threshold),
       };

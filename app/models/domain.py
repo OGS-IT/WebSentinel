@@ -74,6 +74,7 @@ class MonitoredSite(Base):
         Integer, default=60, nullable=False
     )
     max_pages: Mapped[int] = mapped_column(Integer, default=15, nullable=False)
+    fixed_pages: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     crawl_depth: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
     diff_threshold: Mapped[float] = mapped_column(Float, default=2.0, nullable=False)
     last_scan_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

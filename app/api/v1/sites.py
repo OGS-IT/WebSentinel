@@ -21,6 +21,7 @@ from app.schemas.site import (
     SiteResponse,
     SiteUpdate,
 )
+from app.services.crawler import normalize_fixed_pages
 from app.services.scanner_service import (
     create_scan_execution,
     execute_scan_background,
@@ -58,6 +59,7 @@ def _enrich_site_response(db: Session, site: MonitoredSite) -> SiteResponse:
         is_active=bool(site.is_active),
         scan_interval_minutes=site.scan_interval_minutes,
         max_pages=site.max_pages,
+        fixed_pages=list(site.fixed_pages or []),
         crawl_depth=site.crawl_depth,
         diff_threshold=site.diff_threshold,
         last_scan_at=site.last_scan_at,
@@ -122,6 +124,7 @@ def create_site(
         is_active=bool(payload.is_active),
         scan_interval_minutes=payload.scan_interval_minutes,
         max_pages=payload.max_pages,
+        fixed_pages=list(payload.fixed_pages),
         crawl_depth=payload.crawl_depth,
         diff_threshold=payload.diff_threshold,
     )
@@ -158,6 +161,25 @@ def update_site(
         )
 
     update_data = payload.model_dump(exclude_unset=True)
+    if "root_url" in update_data or "fixed_pages" in update_data:
+        if ("root_url" in update_data and update_data["root_url"] is None) or (
+            "fixed_pages" in update_data and update_data["fixed_pages"] is None
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="URL radice e pagine fisse non possono essere null.",
+            )
+        effective_root_url = update_data.get("root_url", site.root_url)
+        candidate_fixed_pages = update_data.get("fixed_pages", site.fixed_pages or [])
+        try:
+            update_data["fixed_pages"] = normalize_fixed_pages(
+                effective_root_url, candidate_fixed_pages
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
     for field_name, value in update_data.items():
         if field_name in {"name", "context_description", "static_language"}:
             if value is None:

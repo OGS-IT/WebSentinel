@@ -1,11 +1,11 @@
-"""Unit and integration tests for v2.3.0 migrations (v5), authentication, and scan APIs."""
+"""Unit and integration tests for v2.4.0 migrations (v6), crawling, and APIs."""
 
 import asyncio
 import base64
 import json
 from collections.abc import Callable
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -38,7 +38,7 @@ from app.models.domain import (
     ScanPageResult,
     utcnow,
 )
-from app.services import scanner_service
+from app.services import crawler, scanner_service
 from app.services.crawler import (
     CrawledPageArtifact,
     normalize_html_content,
@@ -215,26 +215,27 @@ def test_locales_catalog_completeness_and_helpers() -> None:
     assert is_supported_locale("") is False
 
 
-def test_schema_migrations_v1_to_v5_and_downgrade(tmp_path: Path) -> None:
-    assert TARGET_SCHEMA_VERSION == 5
+def test_schema_migrations_v1_to_v6_and_downgrade(tmp_path: Path) -> None:
+    assert TARGET_SCHEMA_VERSION == 6
 
-    # 1. Scenario A: Fresh empty database -> creates all tables and stamps TARGET_SCHEMA_VERSION (5)
+    # 1. Fresh empty database creates and stamps the latest schema.
     fresh_db_url = f"sqlite:///{(tmp_path / 'fresh.db').as_posix()}"
     fresh_engine = build_engine(fresh_db_url)
     final_ver = run_migrations(fresh_engine)
     assert final_ver == TARGET_SCHEMA_VERSION
-    assert get_current_schema_version(fresh_engine) == 5
+    assert get_current_schema_version(fresh_engine) == 6
     with fresh_engine.connect() as conn:
         cols = {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
         assert "context_description" in cols
         assert "evaluate_random_languages_with_llm" in cols
         assert "static_language" in cols
         assert "random_languages_count" in cols
+        assert "fixed_pages" in cols
         scan_cols = {c["name"] for c in inspect(conn).get_columns("scan_executions")}
         assert "cancel_requested" in scan_cols
     fresh_engine.dispose()
 
-    # 2. Scenario B: A legacy v1 database upgrades incrementally through v5.
+    # 2. A legacy v1 database upgrades incrementally through v5 and v6.
     v1_db_url = f"sqlite:///{(tmp_path / 'existing_v1.db').as_posix()}"
     v1_engine = build_engine(v1_db_url)
     with v1_engine.begin() as conn:
@@ -277,9 +278,10 @@ def test_schema_migrations_v1_to_v5_and_downgrade(tmp_path: Path) -> None:
             text("INSERT INTO scan_executions (site_id, status) VALUES (1, 'COMPLETED')")
         )
 
-    assert run_migrations(v1_engine) == 5
-    assert get_current_schema_version(v1_engine) == 5
-    assert run_migrations(v1_engine) == 5
+    assert run_migrations(v1_engine, target_version=5) == 5
+    assert run_migrations(v1_engine) == 6
+    assert get_current_schema_version(v1_engine) == 6
+    assert run_migrations(v1_engine) == 6
 
     with v1_engine.connect() as conn:
         cols_v5 = {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
@@ -287,6 +289,7 @@ def test_schema_migrations_v1_to_v5_and_downgrade(tmp_path: Path) -> None:
         assert "evaluate_random_languages_with_llm" in cols_v5
         assert "static_language" in cols_v5
         assert "random_languages_count" in cols_v5
+        assert "fixed_pages" in cols_v5
         assert "cancel_requested" in {
             c["name"] for c in inspect(conn).get_columns("scan_executions")
         }
@@ -299,11 +302,26 @@ def test_schema_migrations_v1_to_v5_and_downgrade(tmp_path: Path) -> None:
         assert row is not None
         assert row[0] == "en-US"
         assert int(row[1]) == 2
+        assert json.loads(conn.execute(
+            text("SELECT fixed_pages FROM monitored_sites WHERE id = 1")
+        ).scalar_one()) == []
         assert conn.execute(
             text("SELECT cancel_requested FROM scan_executions WHERE id = 1")
         ).scalar_one() == 0
 
-    # 3. Controlled downgrade v5 -> v4 removes cancellation flag; re-upgrade and roll back to v1.
+    # 3. Downgrade v6 -> v5 preserves the cancellation flag and site data.
+    assert downgrade_migrations(v1_engine, target_version=5) == 5
+    with v1_engine.connect() as conn:
+        assert "fixed_pages" not in {
+            c["name"] for c in inspect(conn).get_columns("monitored_sites")
+        }
+        assert "cancel_requested" in {
+            c["name"] for c in inspect(conn).get_columns("scan_executions")
+        }
+        assert conn.execute(text("SELECT name FROM monitored_sites WHERE id = 1")).scalar_one() == "OGS v1 Portal"
+    assert run_migrations(v1_engine) == 6
+
+    # Roll back through v4 and then all the way to v1.
     assert downgrade_migrations(v1_engine, target_version=4) == 4
     assert get_current_schema_version(v1_engine) == 4
     with v1_engine.connect() as conn:
@@ -311,7 +329,7 @@ def test_schema_migrations_v1_to_v5_and_downgrade(tmp_path: Path) -> None:
             c["name"] for c in inspect(conn).get_columns("scan_executions")
         }
 
-    assert run_migrations(v1_engine) == 5
+    assert run_migrations(v1_engine) == 6
     assert downgrade_migrations(v1_engine, target_version=1) == 1
     assert get_current_schema_version(v1_engine) == 1
     with v1_engine.connect() as conn:
@@ -320,6 +338,7 @@ def test_schema_migrations_v1_to_v5_and_downgrade(tmp_path: Path) -> None:
         assert "evaluate_random_languages_with_llm" not in cols_after_drop
         assert "static_language" not in cols_after_drop
         assert "random_languages_count" not in cols_after_drop
+        assert "fixed_pages" not in cols_after_drop
         assert "cancel_requested" not in {
             c["name"] for c in inspect(conn).get_columns("scan_executions")
         }
@@ -330,6 +349,175 @@ def test_schema_migrations_v1_to_v5_and_downgrade(tmp_path: Path) -> None:
         assert versions == [1]
 
     v1_engine.dispose()
+
+
+def test_fixed_pages_crud_validation_and_root_change(client: TestClient) -> None:
+    created = client.post(
+        "/api/v1/sites",
+        json={
+            "name": "Fixed pages",
+            "root_url": "https://portal.ogs.it/base",
+            "max_pages": 0,
+            "fixed_pages": [
+                "/it/bandi",
+                "news",
+                "https://portal.ogs.it/it/bandi/",
+                "  ",
+                "https://portal.ogs.it/path?b=2&a=1#fragment",
+            ],
+        },
+    )
+    assert created.status_code == 201
+    result = created.json()
+    site_id = result["id"]
+    assert result["max_pages"] == 0
+    assert result["fixed_pages"] == [
+        "https://portal.ogs.it/it/bandi",
+        "https://portal.ogs.it/base/news",
+        "https://portal.ogs.it/path?a=1&b=2",
+    ]
+    assert client.get(f"/api/v1/sites/{site_id}").json()["fixed_pages"] == result["fixed_pages"]
+
+    updated = client.patch(
+        f"/api/v1/sites/{site_id}",
+        json={"fixed_pages": ["/it/notizie", "/it/notizie/", "details"]},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["fixed_pages"] == [
+        "https://portal.ogs.it/it/notizie",
+        "https://portal.ogs.it/base/details",
+    ]
+    for bad_url in ("https://external.example/page", "//external.example/page", "/file.pdf", "ftp://portal.ogs.it/path"):
+        assert client.patch(
+            f"/api/v1/sites/{site_id}", json={"fixed_pages": [bad_url]}
+        ).status_code == 422
+        assert client.post(
+            "/api/v1/sites",
+            json={"name": "Invalid site", "root_url": "https://other.ogs.it", "fixed_pages": [bad_url]},
+        ).status_code == 422
+    assert client.patch(
+        f"/api/v1/sites/{site_id}", json={"root_url": "https://new.ogs.it"}
+    ).status_code == 422
+    unchanged = client.get(f"/api/v1/sites/{site_id}").json()
+    assert unchanged["root_url"] == "https://portal.ogs.it/base"
+    assert unchanged["fixed_pages"] == updated.json()["fixed_pages"]
+    changed = client.patch(
+        f"/api/v1/sites/{site_id}",
+        json={"root_url": "https://new.ogs.it", "fixed_pages": ["/valid"]},
+    )
+    assert changed.status_code == 200
+    assert changed.json()["fixed_pages"] == ["https://new.ogs.it/valid"]
+    assert client.patch(
+        f"/api/v1/sites/{site_id}", json={"fixed_pages": [f"/page-{i}" for i in range(101)]}
+    ).status_code == 422
+
+
+def test_discovery_fixed_pages_and_random_sample(monkeypatch: pytest.MonkeyPatch) -> None:
+    page = MagicMock()
+    page.goto = AsyncMock()
+    page.close = AsyncMock()
+    page.evaluate = AsyncMock(return_value=[])
+    context = MagicMock()
+    context.new_page = AsyncMock(return_value=page)
+    context.close = AsyncMock()
+    browser = MagicMock()
+    browser.new_context = AsyncMock(return_value=context)
+    monkeypatch.setattr(
+        crawler,
+        "fetch_sitemap_urls",
+        AsyncMock(return_value=[
+            "https://portal.ogs.it/fixed",
+            "https://portal.ogs.it/one",
+            "https://portal.ogs.it/two",
+            "https://portal.ogs.it/three",
+        ]),
+    )
+    sample = MagicMock(side_effect=lambda pool, count: pool[-count:])
+    monkeypatch.setattr(crawler.random, "sample", sample)
+
+    fixed = ["/fixed", "/required"]
+    result = asyncio.run(
+        crawler.discover_site_pages(
+            browser, "https://portal.ogs.it", 2, 1, fixed_pages=fixed
+        )
+    )
+    assert result == [
+        "https://portal.ogs.it/fixed",
+        "https://portal.ogs.it/required",
+        "https://portal.ogs.it/two",
+        "https://portal.ogs.it/three",
+    ]
+    pool, count = sample.call_args.args
+    assert count == 2
+    assert len(pool) > count
+    assert not set(pool).intersection(result[:2])
+    assert len(set(result)) == len(result)
+    assert page.close.await_count == 1
+    assert context.close.await_count == 1
+
+    only_fixed = asyncio.run(
+        crawler.discover_site_pages(
+            browser, "https://portal.ogs.it", 0, 1, fixed_pages=fixed
+        )
+    )
+    assert only_fixed == result[:2]
+    assert asyncio.run(
+        crawler.discover_site_pages(browser, "https://portal.ogs.it", 0, 1)
+    ) == ["https://portal.ogs.it/"]
+    assert browser.new_context.await_count == 1
+    stopped = asyncio.run(
+        crawler.discover_site_pages(
+            browser, "https://portal.ogs.it", 2, 1,
+            should_stop=lambda: True, fixed_pages=fixed,
+        )
+    )
+    assert stopped == result[:2]
+    assert page.close.await_count == 2
+    assert context.close.await_count == 2
+
+
+def test_crawl_captures_fixed_pages_for_each_language(monkeypatch: pytest.MonkeyPatch) -> None:
+    browser = MagicMock()
+    browser.close = AsyncMock()
+    playwright = MagicMock()
+    playwright.chromium.launch = AsyncMock(return_value=browser)
+    manager = MagicMock()
+    manager.__aenter__ = AsyncMock(return_value=playwright)
+    manager.__aexit__ = AsyncMock(return_value=False)
+    monkeypatch.setattr(crawler, "async_playwright", lambda: manager)
+    captured: list[tuple[str, str]] = []
+
+    async def capture(**kwargs: object) -> CrawledPageArtifact:
+        page_url = str(kwargs["page_url"])
+        language = str(kwargs["language"])
+        captured.append((page_url, language))
+        return CrawledPageArtifact(
+            page_url=page_url,
+            language=language,
+            http_status=200,
+            raw_html_path="raw",
+            normalized_text_path="text",
+            screenshot_path="image",
+            normalized_text="",
+            external_links=[],
+        )
+
+    monkeypatch.setattr(crawler, "capture_page_for_language", capture)
+    monkeypatch.setattr(crawler.asyncio, "sleep", AsyncMock())
+    artifacts = asyncio.run(
+        crawler.crawl_site(
+            1, 2, "https://portal.ogs.it", 0, 1, ["en-US", "it-IT"],
+            fixed_pages=["/first", "/second"],
+        )
+    )
+    assert captured == [
+        ("https://portal.ogs.it/first", "en-US"),
+        ("https://portal.ogs.it/first", "it-IT"),
+        ("https://portal.ogs.it/second", "en-US"),
+        ("https://portal.ogs.it/second", "it-IT"),
+    ]
+    assert len(artifacts) == 4
+    browser.close.assert_awaited_once()
 
 
 def test_select_scan_languages_static_plus_n_random_from_full_catalog() -> None:
@@ -569,14 +757,14 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
     test_settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Health check includes version 2.3.0
+    # Health check includes version 2.4.0
     health_resp = client.get("/health")
     assert health_resp.status_code == 200
-    assert health_resp.json()["version"] == "2.3.0"
+    assert health_resp.json()["version"] == "2.4.0"
 
     index_resp = client.get("/")
     assert index_resp.status_code == 200
-    assert "/static/app.js?v=2.3.0" in index_resp.text
+    assert "/static/app.js?v=2.4.0" in index_resp.text
 
     # GET /api/v1/sites/languages returns full catalog (must not collide with /{site_id})
     langs_resp = client.get("/api/v1/sites/languages")
@@ -900,7 +1088,11 @@ def test_background_scan_honors_cancellation_and_cleans_stale_runs(
     db_session: Session,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    site = MonitoredSite(name="Cancellation worker", root_url="https://worker.ogs.it")
+    site = MonitoredSite(
+        name="Cancellation worker",
+        root_url="https://worker.ogs.it",
+        fixed_pages=["https://worker.ogs.it/fixed"],
+    )
     db_session.add(site)
     db_session.commit()
     db_session.refresh(site)
@@ -911,8 +1103,12 @@ def test_background_scan_honors_cancellation_and_cleans_stale_runs(
     monkeypatch.setattr("app.services.scanner_service.SessionLocal", lambda: db_session)
 
     async def cancel_during_crawl(
-        *, should_stop: Callable[[], bool] | None = None, **_: object
+        *,
+        should_stop: Callable[[], bool] | None = None,
+        fixed_pages: list[str] | None = None,
+        **_: object,
     ) -> list[CrawledPageArtifact]:
+        assert fixed_pages == ["https://worker.ogs.it/fixed"]
         event = scanner_service.ACTIVE_SCAN_CANCEL_EVENTS[scan_id]
         event.set()
         assert should_stop is not None and should_stop()

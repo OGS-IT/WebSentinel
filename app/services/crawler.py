@@ -172,6 +172,26 @@ def is_valid_internal_url(candidate_url: str, root_host: str) -> bool:
     return True
 
 
+def normalize_fixed_pages(root_url: str, raw_pages: list[str] | None) -> list[str]:
+    """Normalize and deduplicate fixed pages belonging to the site's host."""
+    normalized_root = normalize_url(root_url)
+    root_host = urlparse(normalized_root).netloc.lower()
+    pages: list[str] = []
+    seen: set[str] = set()
+    for raw_page in raw_pages or []:
+        item = raw_page.strip()
+        if not item:
+            continue
+        url = urljoin(f"{normalized_root.rstrip('/')}/", item)
+        normalized = normalize_url(url)
+        if not is_valid_internal_url(normalized, root_host):
+            raise ValueError(f"Pagina fissa non valida o esterna al sito: {item}")
+        if normalized not in seen:
+            seen.add(normalized)
+            pages.append(normalized)
+    return pages
+
+
 def normalize_html_content(raw_html: str, page_url: str) -> tuple[str, list[str]]:
     """Extract deterministic visible text and sorted [EXTERNAL_LINKS] from rendered HTML."""
     try:
@@ -300,10 +320,17 @@ async def discover_site_pages(
     crawl_depth: int,
     reference_language: str = DEFAULT_STATIC_LANGUAGE,
     should_stop: Callable[[], bool] | None = None,
+    fixed_pages: list[str] | None = None,
 ) -> list[str]:
-    """Discover internal pages up to crawl_depth and max_pages via <a href> and /sitemap.xml."""
+    """Return fixed pages followed by a random sample of discovered internal pages."""
     normalized_root = normalize_url(root_url)
     root_host = urlparse(normalized_root).netloc.lower()
+    normalized_fixed = normalize_fixed_pages(root_url, fixed_pages)
+    fixed_set = set(normalized_fixed)
+    if max_pages <= 0:
+        return normalized_fixed or [normalized_root]
+
+    candidate_limit = max(max_pages * 5, max_pages + len(fixed_set) + 25)
     ref_lang = (
         reference_language.strip()
         if is_supported_locale((reference_language or "").strip())
@@ -314,9 +341,9 @@ async def discover_site_pages(
     ordered_pages: list[str] = []
     queue: deque[tuple[str, int]] = deque([(normalized_root, 0)])
 
-    sitemap_candidates = await fetch_sitemap_urls(normalized_root, max_urls=max_pages * 2)
+    sitemap_candidates = await fetch_sitemap_urls(normalized_root, max_urls=candidate_limit)
     for sm_url in sitemap_candidates:
-        if sm_url != normalized_root:
+        if sm_url != normalized_root and crawl_depth >= 1:
             queue.append((sm_url, 1))
 
     context = await browser.new_context(
@@ -328,7 +355,7 @@ async def discover_site_pages(
     page = await context.new_page()
 
     try:
-        while queue and len(ordered_pages) < max_pages:
+        while queue and len(ordered_pages) < candidate_limit:
             if should_stop is not None and should_stop():
                 break
             current_url, depth = queue.popleft()
@@ -337,7 +364,7 @@ async def discover_site_pages(
             visited.add(current_url)
             ordered_pages.append(current_url)
 
-            if depth >= crawl_depth or len(ordered_pages) >= max_pages:
+            if depth >= crawl_depth or len(ordered_pages) >= candidate_limit:
                 continue
 
             try:
@@ -383,7 +410,10 @@ async def discover_site_pages(
         await page.close()
         await context.close()
 
-    return ordered_pages[:max_pages]
+    random_pool = [url for url in ordered_pages if url not in fixed_set]
+    sample_count = min(max_pages, len(random_pool))
+    sampled_random = random.sample(random_pool, sample_count) if sample_count else []
+    return [*normalized_fixed, *sampled_random] or [normalized_root]
 
 
 async def capture_page_for_language(
@@ -473,6 +503,7 @@ async def crawl_site(
     crawl_depth: int,
     languages: list[str],
     should_stop: Callable[[], bool] | None = None,
+    fixed_pages: list[str] | None = None,
 ) -> list[CrawledPageArtifact]:
     """Discover pages using the static reference locale and capture all (page_url, language) pairs."""
     results: list[CrawledPageArtifact] = []
@@ -491,6 +522,7 @@ async def crawl_site(
                 crawl_depth=crawl_depth,
                 reference_language=ref_lang,
                 should_stop=should_stop,
+                fixed_pages=fixed_pages,
             )
             if not discovered_pages:
                 discovered_pages = [normalize_url(root_url)]

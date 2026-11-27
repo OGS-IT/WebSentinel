@@ -240,7 +240,7 @@
                         <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-500 mt-1.5">
                           <span class="font-mono font-semibold text-slate-700 bg-slate-100 px-1.5 py-0.2 rounded border border-slate-200" x-text="'Lingua rif.: ' + (site.static_language || 'en-US') + ' · +' + (site.random_languages_count ?? 2) + ' random'"></span>
                           <span>·</span>
-                          <span class="text-slate-400" x-text="'Max ' + site.max_pages + ' pagine · Profondità ' + site.crawl_depth + ' · Soglia diff ' + site.diff_threshold + '%'"></span>
+                          <span class="text-slate-400" x-text="((Array.isArray(site.fixed_pages) && site.fixed_pages.length > 0) ? (site.fixed_pages.length + ' fisse + ') : '') + site.max_pages + ' random · Profondità ' + site.crawl_depth + ' · Soglia diff ' + site.diff_threshold + '%'"></span>
                           <span>·</span>
                           <span
                             class="font-medium"
@@ -804,6 +804,21 @@
         </div>
 
         <div>
+          <label for="site_fixed_pages" class="block text-xs font-semibold text-slate-700 mb-1">Pagine Fisse da Verificare ad Ogni Scansione (una URL o percorso per riga)</label>
+          <textarea
+            id="site_fixed_pages"
+            rows="3"
+            x-model="siteForm.fixed_pages_text"
+            placeholder="/it/bandi&#10;/it/notizie&#10;https://www.ogs.it/it/contatti"
+            class="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono leading-relaxed focus:border-sky-500 focus:outline-none"
+          ></textarea>
+          <p class="mt-1 text-[11px] text-slate-400 flex justify-between">
+            <span>Queste pagine vengono sempre verificate a ogni scansione in aggiunta alle N pagine randomiche.</span>
+            <span x-text="parsedFixedPagesCount + ' pagine fisse'"></span>
+          </p>
+        </div>
+
+        <div>
           <label for="site_context_description" class="block text-xs font-semibold text-slate-700 mb-1">
             Descrizione Contesto del Sito (per analisi LLM)
           </label>
@@ -896,15 +911,16 @@
 
         <div class="grid grid-cols-2 gap-4">
           <div>
-            <label class="block text-xs font-semibold text-slate-700 mb-1">Max Pagine per Scansione</label>
+            <label class="block text-xs font-semibold text-slate-700 mb-1">N. Pagine Randomiche per Scansione</label>
             <input
               type="number"
-              min="1"
+              min="0"
               max="200"
               required
               x-model.number="siteForm.max_pages"
               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
             />
+            <p class="mt-1 text-[11px] text-slate-400">Numero di pagine aggiuntive selezionate casualmente tramite crawling (escluse le pagine fisse).</p>
           </div>
 
           <div>
@@ -971,6 +987,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=2.3.0"></script>
+  <script src="/static/app.js?v=2.4.0"></script>
 </body>
 </html>
