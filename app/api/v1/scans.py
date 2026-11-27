@@ -22,6 +22,7 @@ from app.schemas.scan import (
     BaselineApproveResponse,
     PaginatedScansResponse,
     ScanDetailResponse,
+    ScanNotificationPreviewResponse,
     ScanPageResultResponse,
     ScanSummaryResponse,
 )
@@ -77,7 +78,12 @@ def list_site_scans(
         page=page,
         page_size=page_size,
         total=total,
-        items=[ScanSummaryResponse.model_validate(s) for s in scans],
+        items=[
+            ScanSummaryResponse.model_validate(s).model_copy(
+                update={"has_notification_preview": bool(s.notification_preview_html)}
+            )
+            for s in scans
+        ],
     )
 
 
@@ -177,7 +183,31 @@ def get_scan_detail(
         started_at=scan.started_at,
         finished_at=scan.finished_at,
         error_message=scan.error_message,
+        has_notification_preview=bool(scan.notification_preview_html),
         page_results=enriched_results,
+    )
+
+
+@router.get("/scans/{scan_id}/notification-preview", response_model=ScanNotificationPreviewResponse)
+def get_notification_preview(
+    scan_id: int,
+    db: Session = Depends(get_db),
+    _: AuthenticatedUser = Depends(get_current_user),
+) -> ScanNotificationPreviewResponse:
+    scan = db.get(ScanExecution, scan_id)
+    if scan is None:
+        raise HTTPException(status_code=404, detail=f"ScanExecution {scan_id} not found.")
+    if not scan.notification_preview_html:
+        raise HTTPException(status_code=404, detail="Nessuna anteprima email disponibile per questa scansione.")
+    site = db.get(MonitoredSite, scan.site_id)
+    if site is None:
+        raise HTTPException(status_code=404, detail=f"MonitoredSite {scan.site_id} not found.")
+    return ScanNotificationPreviewResponse(
+        scan_id=scan.id, site_id=site.id, site_name=site.name,
+        overall_verdict=scan.overall_verdict,
+        subject=scan.notification_preview_subject or "",
+        recipients=list(scan.notification_preview_recipients or []),
+        html_body=scan.notification_preview_html,
     )
 
 

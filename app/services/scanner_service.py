@@ -7,10 +7,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.database import SessionLocal
+from app.core.config import get_settings
 from app.core.locales import DEFAULT_STATIC_LANGUAGE
-from app.models.domain import MonitoredSite, ScanExecution, ScanPageResult, utcnow
+from app.models.domain import DistributionList, MonitoredSite, ScanExecution, ScanPageResult, utcnow
 from app.services.crawler import crawl_site, select_scan_languages
 from app.services.detector import evaluate_page_against_baseline
+from app.services.email_notifier import send_scan_alert_email
 from app.services.llm_analyzer import analyze_with_qwen
 
 logger = logging.getLogger(__name__)
@@ -264,7 +266,32 @@ async def execute_scan_background(scan_id: int) -> None:
         scan.pages_scanned = len(created_results)
         scan.finished_at = now
         site.last_scan_at = now
+        should_notify = scan.overall_verdict != "CLEAN" and site.notification_list_id is not None
+        cfg = get_settings()
+
+        async def notify() -> None:
+            try:
+                dl = db.get(DistributionList, site.notification_list_id)
+                if dl is not None:
+                    await send_scan_alert_email(
+                        site=site, scan=scan, page_results=created_results,
+                        recipients=list(dl.recipients or []), settings=cfg,
+                    )
+                else:
+                    logger.warning("Lista di notifica %s inesistente.", site.notification_list_id)
+            except Exception:
+                logger.exception("Notifica fallita per scansione completata %s.", scan_id)
+
+        if should_notify and cfg.ENVIRONMENT == "development":
+            await notify()
         db.commit()
+        if should_notify and cfg.ENVIRONMENT != "development":
+            await notify()
+            try:
+                db.commit()
+            except Exception:
+                db.rollback()
+                logger.exception("Salvataggio notifica fallito per scansione completata %s.", scan_id)
 
     except Exception as exc:
         logger.exception("Unhandled error during scan execution %s: %s", scan_id, exc)

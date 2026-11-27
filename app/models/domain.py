@@ -15,6 +15,7 @@ from sqlalchemy import (
     Text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.dialects.mysql import MEDIUMTEXT
 
 from app.core.database import Base
 
@@ -43,6 +44,25 @@ class SchemaVersion(Base):
     description: Mapped[str] = mapped_column(String(255), nullable=False)
     applied_at: Mapped[datetime] = mapped_column(
         DateTime, default=utcnow, nullable=False
+    )
+
+
+class DistributionList(Base):
+    """Email distribution list for scan anomaly notifications."""
+
+    __tablename__ = "distribution_lists"
+    __table_args__ = MYSQL_TABLE_ARGS
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(150), unique=True, index=True, nullable=False)
+    description: Mapped[str] = mapped_column(String(1000), nullable=False, default="")
+    recipients: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utcnow, onupdate=utcnow, nullable=False
+    )
+    sites: Mapped[list["MonitoredSite"]] = relationship(
+        "MonitoredSite", back_populates="notification_list", passive_deletes="all"
     )
 
 
@@ -75,6 +95,10 @@ class MonitoredSite(Base):
     )
     max_pages: Mapped[int] = mapped_column(Integer, default=15, nullable=False)
     fixed_pages: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    notification_list_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("distribution_lists.id", ondelete="RESTRICT"),
+        nullable=True, index=True,
+    )
     crawl_depth: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
     diff_threshold: Mapped[float] = mapped_column(Float, default=2.0, nullable=False)
     last_scan_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -82,6 +106,9 @@ class MonitoredSite(Base):
         DateTime, default=utcnow, nullable=False
     )
 
+    notification_list: Mapped["DistributionList | None"] = relationship(
+        "DistributionList", back_populates="sites"
+    )
     baselines: Mapped[list["PageBaseline"]] = relationship(
         "PageBaseline",
         back_populates="site",
@@ -169,6 +196,11 @@ class ScanExecution(Base):
     )
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    notification_preview_subject: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    notification_preview_recipients: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    notification_preview_html: Mapped[str | None] = mapped_column(
+        Text().with_variant(MEDIUMTEXT(), "mysql", "mariadb"), nullable=True
+    )
 
     site: Mapped["MonitoredSite"] = relationship(
         "MonitoredSite", back_populates="scans"

@@ -1,8 +1,21 @@
-# OGS Web Integrity Sentinel (v2.5.0)
+# OGS Web Integrity Sentinel (v2.7.0)
 
 Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale multi-lingua e verifica semantica contestuale tramite LLM per i portali web e le piattaforme operative dell'**OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)**.
 
 ---
+
+## Novità della Versione 2.7.0 (Schema DB v8)
+
+- In `ENVIRONMENT=development` le notifiche non sono inviate via SMTP: l'anteprima HTML è salvata con la scansione e mostrata automaticamente nella console, una volta per scheda del browser. L'anteprima è isolata in un iframe sandbox e si chiude con **Chiudi**.
+- In `staging` e `production` l'invio SMTP rimane attivo se configurato. In `.env` o `.env.example` usare i parametri base `SMTP_*`, oppure gli override `DEVELOPMENT_SMTP_*`, `STAGING_SMTP_*`, `PRODUCTION_SMTP_*` per l'ambiente attivo: un override impostato prevale sul valore base, anche se vuoto o `false`. Lasciare commentati quelli non utilizzati; le password devono rimanere fuori dal repository. `APP_PUBLIC_BASE_URL` deve indicare l'URL pubblico della console.
+- La migrazione `v7 -> v8` aggiunge i campi nullable dell'anteprima a `scan_executions`; il rollback `v8 -> v7` elimina le anteprime salvate.
+
+## Novità della Versione 2.6.0 (Schema DB v7)
+
+- In **Settings → Impostazioni generali**, Admin e Operator gestiscono liste di distribuzione email; una lista associata a un portale non può essere eliminata. Viewer può consultarle.
+- Il campo **Notifica a** associa facoltativamente una lista a ciascun sito. Una scansione completata con esito `WARNING` o `ALERT` genera un'email con riepilogo, sole pagine difformi e link diretto; le scansioni `CLEAN`, interrotte o fallite non generano notifiche.
+- La migrazione `v6 -> v7` introduce le liste e l'associazione ai siti; il rollback `v7 -> v6` elimina queste configurazioni.
+- Configurare tramite variabili d'ambiente `SMTP_HOST` (vuoto disabilita l'invio), `SMTP_PORT` (25), `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_USE_TLS` (STARTTLS, default `false`), `SMTP_USE_SSL` (default `false`), `SMTP_TIMEOUT_SECONDS` (20), `SMTP_FROM_EMAIL` (`ogs-web-sentinel@ogs.it`), `SMTP_FROM_NAME` (`OGS Web Integrity Sentinel`) e `APP_PUBLIC_BASE_URL` (default `http://127.0.0.1:8000`). Usare l'URL pubblico effettivo e scegliere TLS oppure SSL secondo il server SMTP. Gli errori SMTP sono registrati nei log e non cambiano l'esito della scansione.
 
 ## Novità della Versione 2.5.0 (Schema DB v6)
 

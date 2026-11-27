@@ -12,7 +12,7 @@ from app.core.locales import (
     SUPPORTED_LOCALES,
 )
 from app.core.security import AuthenticatedUser, get_current_user, require_roles
-from app.models.domain import MonitoredSite, ScanExecution
+from app.models.domain import DistributionList, MonitoredSite, ScanExecution
 from app.schemas.site import (
     LocaleOption,
     ScanStopResponse,
@@ -60,12 +60,15 @@ def _enrich_site_response(db: Session, site: MonitoredSite) -> SiteResponse:
         scan_interval_minutes=site.scan_interval_minutes,
         max_pages=site.max_pages,
         fixed_pages=list(site.fixed_pages or []),
+        notification_list_id=site.notification_list_id,
+        notification_list_name=site.notification_list.name if site.notification_list else None,
         crawl_depth=site.crawl_depth,
         diff_threshold=site.diff_threshold,
         last_scan_at=site.last_scan_at,
         created_at=site.created_at,
         last_scan_id=latest_scan.id if latest_scan else None,
         last_scan_status=latest_scan.status if latest_scan else None,
+        last_scan_has_notification_preview=bool(latest_scan and latest_scan.notification_preview_html),
         last_overall_verdict=latest_scan.overall_verdict if latest_scan else None,
         last_pages_scanned=latest_scan.pages_scanned if latest_scan else None,
     )
@@ -114,6 +117,8 @@ def create_site(
     _: AuthenticatedUser = Depends(require_roles(["Admin", "Operator"])),
 ) -> SiteResponse:
     """Register a new monitored website and schedule periodic integrity checks."""
+    if payload.notification_list_id is not None and db.get(DistributionList, payload.notification_list_id) is None:
+        raise HTTPException(status_code=422, detail="Lista di distribuzione inesistente.")
     site = MonitoredSite(
         name=str(payload.name or "").strip(),
         root_url=payload.root_url,
@@ -125,6 +130,7 @@ def create_site(
         scan_interval_minutes=payload.scan_interval_minutes,
         max_pages=payload.max_pages,
         fixed_pages=list(payload.fixed_pages),
+        notification_list_id=payload.notification_list_id,
         crawl_depth=payload.crawl_depth,
         diff_threshold=payload.diff_threshold,
     )
@@ -133,6 +139,8 @@ def create_site(
         db.commit()
     except IntegrityError as exc:
         db.rollback()
+        if payload.notification_list_id is not None and db.get(DistributionList, payload.notification_list_id) is None:
+            raise HTTPException(status_code=422, detail="Lista di distribuzione inesistente.") from exc
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"A monitored site with root_url '{payload.root_url}' already exists.",
@@ -161,6 +169,9 @@ def update_site(
         )
 
     update_data = payload.model_dump(exclude_unset=True)
+    list_id = update_data.get("notification_list_id")
+    if list_id is not None and db.get(DistributionList, list_id) is None:
+        raise HTTPException(status_code=422, detail="Lista di distribuzione inesistente.")
     if "root_url" in update_data or "fixed_pages" in update_data:
         if ("root_url" in update_data and update_data["root_url"] is None) or (
             "fixed_pages" in update_data and update_data["fixed_pages"] is None
@@ -201,6 +212,8 @@ def update_site(
         db.commit()
     except IntegrityError as exc:
         db.rollback()
+        if list_id is not None and db.get(DistributionList, list_id) is None:
+            raise HTTPException(status_code=422, detail="Lista di distribuzione inesistente.") from exc
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Duplicate root_url conflict.",

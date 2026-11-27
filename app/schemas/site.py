@@ -36,6 +36,7 @@ class SiteBase(BaseModel):
     scan_interval_minutes: int = Field(default=60, ge=5, le=10080)
     max_pages: int = Field(default=15, ge=0, le=200)
     fixed_pages: list[str] = Field(default_factory=list, max_length=100)
+    notification_list_id: int | None = Field(default=None, ge=1)
     crawl_depth: int = Field(default=2, ge=0, le=5)
     diff_threshold: float = Field(default=2.0, ge=0.0, le=100.0)
 
@@ -78,6 +79,7 @@ class SiteUpdate(BaseModel):
     scan_interval_minutes: int | None = Field(default=None, ge=5, le=10080)
     max_pages: int | None = Field(default=None, ge=0, le=200)
     fixed_pages: list[str] | None = Field(default=None, max_length=100)
+    notification_list_id: int | None = Field(default=None, ge=1)
     crawl_depth: int | None = Field(default=None, ge=0, le=5)
     diff_threshold: float | None = Field(default=None, ge=0.0, le=100.0)
 
@@ -108,10 +110,12 @@ class SiteResponse(SiteBase):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
+    notification_list_name: str | None = None
     last_scan_at: datetime | None = None
     created_at: datetime
     last_scan_id: int | None = None
     last_scan_status: str | None = None
+    last_scan_has_notification_preview: bool = False
     last_overall_verdict: str | None = None
     last_pages_scanned: int | None = None
 

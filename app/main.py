@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 
-from app.api.v1 import auth, scans, sites
+from app.api.v1 import auth, distribution_lists, scans, sites
 from app.core.config import get_settings
 from app.core.database import SessionLocal, engine, init_db
 from app.core.migrations import get_current_schema_version
@@ -59,7 +59,7 @@ def create_app() -> FastAPI:
             "Sistema di monitoraggio anti-defacement e verifica dell'integrità dei siti web "
             "istituzionali e portali di interscambio dati per OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)."
         ),
-        version="2.5.0",
+        version="2.7.0",
         lifespan=lifespan,
     )
 
@@ -88,6 +88,7 @@ def create_app() -> FastAPI:
 
     api_v1_router = APIRouter(prefix="/api/v1")
     api_v1_router.include_router(auth.router)
+    api_v1_router.include_router(distribution_lists.router)
     api_v1_router.include_router(sites.router)
     api_v1_router.include_router(scans.router)
     application.include_router(api_v1_router)
@@ -97,7 +98,7 @@ def create_app() -> FastAPI:
         return {
             "status": "healthy",
             "service": settings.APP_NAME,
-            "version": "2.5.0",
+            "version": "2.7.0",
             "environment": settings.ENVIRONMENT,
             "db_schema_version": get_current_schema_version(engine),
         }

@@ -51,6 +51,7 @@ class ScanSummaryResponse(BaseModel):
     started_at: datetime
     finished_at: datetime | None = None
     error_message: str | None = None
+    has_notification_preview: bool = False
 
 
 class PaginatedScansResponse(BaseModel):
@@ -72,6 +73,18 @@ class ScanDetailResponse(ScanSummaryResponse):
     site_root_url: str
     site_static_language: str
     page_results: list[ScanPageResultResponse]
+
+
+class ScanNotificationPreviewResponse(BaseModel):
+    """HTML email notification preview generated in development environment."""
+
+    scan_id: int
+    site_id: int
+    site_name: str
+    overall_verdict: str
+    subject: str
+    recipients: list[str]
+    html_body: str
 
 
 class BaselineApproveResponse(BaseModel):

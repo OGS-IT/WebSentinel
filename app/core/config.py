@@ -4,7 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -48,10 +48,61 @@ class Settings(BaseSettings):
     QWEN_MODEL_NAME: str = Field(default="qwen-plus")
     QWEN_TIMEOUT_SECONDS: float = Field(default=3600.0, ge=10.0, le=7200.0)
 
+    SMTP_HOST: str = Field(default="")
+    SMTP_PORT: int = Field(default=25)
+    SMTP_USERNAME: str = Field(default="")
+    SMTP_PASSWORD: str = Field(default="")
+    SMTP_USE_TLS: bool = Field(default=False)
+    SMTP_USE_SSL: bool = Field(default=False)
+    SMTP_TIMEOUT_SECONDS: float = Field(default=20.0)
+    SMTP_FROM_EMAIL: str = Field(default="ogs-web-sentinel@ogs.it")
+    SMTP_FROM_NAME: str = Field(default="OGS Web Integrity Sentinel")
+    APP_PUBLIC_BASE_URL: str = Field(default="http://127.0.0.1:8000")
+
+    DEVELOPMENT_SMTP_HOST: str | None = Field(default=None)
+    DEVELOPMENT_SMTP_PORT: int | None = Field(default=None)
+    DEVELOPMENT_SMTP_USERNAME: str | None = Field(default=None)
+    DEVELOPMENT_SMTP_PASSWORD: str | None = Field(default=None)
+    DEVELOPMENT_SMTP_USE_TLS: bool | None = Field(default=None)
+    DEVELOPMENT_SMTP_USE_SSL: bool | None = Field(default=None)
+    DEVELOPMENT_SMTP_TIMEOUT_SECONDS: float | None = Field(default=None)
+    DEVELOPMENT_SMTP_FROM_EMAIL: str | None = Field(default=None)
+    DEVELOPMENT_SMTP_FROM_NAME: str | None = Field(default=None)
+    STAGING_SMTP_HOST: str | None = Field(default=None)
+    STAGING_SMTP_PORT: int | None = Field(default=None)
+    STAGING_SMTP_USERNAME: str | None = Field(default=None)
+    STAGING_SMTP_PASSWORD: str | None = Field(default=None)
+    STAGING_SMTP_USE_TLS: bool | None = Field(default=None)
+    STAGING_SMTP_USE_SSL: bool | None = Field(default=None)
+    STAGING_SMTP_TIMEOUT_SECONDS: float | None = Field(default=None)
+    STAGING_SMTP_FROM_EMAIL: str | None = Field(default=None)
+    STAGING_SMTP_FROM_NAME: str | None = Field(default=None)
+    PRODUCTION_SMTP_HOST: str | None = Field(default=None)
+    PRODUCTION_SMTP_PORT: int | None = Field(default=None)
+    PRODUCTION_SMTP_USERNAME: str | None = Field(default=None)
+    PRODUCTION_SMTP_PASSWORD: str | None = Field(default=None)
+    PRODUCTION_SMTP_USE_TLS: bool | None = Field(default=None)
+    PRODUCTION_SMTP_USE_SSL: bool | None = Field(default=None)
+    PRODUCTION_SMTP_TIMEOUT_SECONDS: float | None = Field(default=None)
+    PRODUCTION_SMTP_FROM_EMAIL: str | None = Field(default=None)
+    PRODUCTION_SMTP_FROM_NAME: str | None = Field(default=None)
+
     ARTIFACTS_DIR: str = Field(default="data/artifacts")
     MAX_PAGES_PER_SITE: int = Field(default=15, ge=1, le=200)
     CRAWL_DEPTH: int = Field(default=2, ge=0, le=5)
     DIFF_THRESHOLD_PERCENT: float = Field(default=2.0, ge=0.0, le=100.0)
+
+    @model_validator(mode="after")
+    def _resolve_environment_smtp_settings(self) -> "Settings":
+        prefix = self.ENVIRONMENT.upper()
+        for suffix in (
+            "HOST", "PORT", "USERNAME", "PASSWORD", "USE_TLS", "USE_SSL",
+            "TIMEOUT_SECONDS", "FROM_EMAIL", "FROM_NAME",
+        ):
+            override = getattr(self, f"{prefix}_SMTP_{suffix}")
+            if override is not None:
+                setattr(self, f"SMTP_{suffix}", override)
+        return self
 
     @property
     def is_dev_bypass_active(self) -> bool:

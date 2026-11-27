@@ -4,18 +4,20 @@ import argparse
 import logging
 import re
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
-from sqlalchemy import inspect, text
+from sqlalchemy import MetaData, Table, inspect, text
 from sqlalchemy.engine import Connection, Engine, Inspector
+from sqlalchemy.schema import CreateTable
 
 from app.core.database import Base, engine
-from app.models.domain import SchemaVersion, utcnow
+from app.models.domain import DistributionList, SchemaVersion, utcnow
 
 logger = logging.getLogger(__name__)
 
-TARGET_SCHEMA_VERSION: int = 6
+TARGET_SCHEMA_VERSION: int = 8
 BASELINE_V1_DESCRIPTION: str = "Baseline v1.0.0 schema"
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -362,6 +364,113 @@ def _downgrade_v6_to_v5(conn: Connection, inspector: Inspector) -> None:
         conn.execute(text("DELETE FROM schema_versions WHERE version = :ver"), {"ver": 6})
 
 
+def _upgrade_v6_to_v7(conn: Connection, inspector: Inspector) -> None:
+    """Create distribution lists and associate monitored sites."""
+    _ = inspector
+    DistributionList.__table__.create(bind=conn, checkfirst=True)
+    add_column(
+        conn, "monitored_sites", "notification_list_id",
+        "INT NULL", "INTEGER NULL REFERENCES distribution_lists(id) ON DELETE RESTRICT",
+    )
+    if table_exists(conn, "monitored_sites"):
+        indexes = {idx["name"] for idx in inspect(conn).get_indexes("monitored_sites")}
+        if "ix_monitored_sites_notification_list_id" not in indexes:
+            conn.execute(text(
+                "CREATE INDEX ix_monitored_sites_notification_list_id "
+                "ON monitored_sites (notification_list_id)"
+            ))
+        if conn.dialect.name in {"mysql", "mariadb"}:
+            fks = inspect(conn).get_foreign_keys("monitored_sites")
+            if not any(
+                fk["constrained_columns"] == ["notification_list_id"]
+                and fk["referred_table"] == "distribution_lists"
+                and fk["referred_columns"] == ["id"]
+                for fk in fks
+            ):
+                conn.execute(text(
+                    "ALTER TABLE `monitored_sites` ADD CONSTRAINT "
+                    "`fk_monitored_sites_notification_list_id` FOREIGN KEY "
+                    "(`notification_list_id`) REFERENCES `distribution_lists` (`id`) ON DELETE RESTRICT"
+                ))
+
+
+def _downgrade_v7_to_v6(conn: Connection, inspector: Inspector) -> None:
+    """Remove site associations and distribution lists."""
+    _ = inspector
+    if table_exists(conn, "monitored_sites"):
+        if conn.dialect.name in {"mysql", "mariadb"}:
+            for fk in inspect(conn).get_foreign_keys("monitored_sites"):
+                if "notification_list_id" in fk["constrained_columns"] and fk["name"]:
+                    conn.execute(text(
+                        f"ALTER TABLE `monitored_sites` DROP FOREIGN KEY {_quote_ident(conn, fk['name'])}"
+                    ))
+        indexes = {idx["name"] for idx in inspect(conn).get_indexes("monitored_sites")}
+        if "ix_monitored_sites_notification_list_id" in indexes:
+            if conn.dialect.name in {"mysql", "mariadb"}:
+                conn.execute(text("DROP INDEX `ix_monitored_sites_notification_list_id` ON `monitored_sites`"))
+            else:
+                conn.execute(text('DROP INDEX "ix_monitored_sites_notification_list_id"'))
+    if conn.dialect.name == "sqlite" and column_exists(conn, "monitored_sites", "notification_list_id"):
+        columns = [
+            col["name"] for col in inspect(conn).get_columns("monitored_sites")
+            if col["name"] != "notification_list_id"
+        ]
+        original_sql = conn.execute(text(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'monitored_sites'"
+        )).scalar_one()
+        has_autoincrement = "AUTOINCREMENT" in original_sql.upper()
+        sequence = None
+        if has_autoincrement:
+            sequence = conn.execute(text(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'monitored_sites'"
+            )).scalar_one_or_none()
+        objects = conn.execute(text(
+            "SELECT sql FROM sqlite_master WHERE tbl_name = 'monitored_sites' "
+            "AND type IN ('index', 'trigger') AND sql IS NOT NULL"
+        )).scalars().all()
+        original = Table(
+            "monitored_sites", MetaData(), autoload_with=conn,
+            include_columns=columns, resolve_fks=False,
+        )
+        temporary = original.to_metadata(MetaData(), name="monitored_sites__v7_tmp")
+        if has_autoincrement:
+            temporary.dialect_options["sqlite"]["autoincrement"] = True
+        conn.execute(CreateTable(temporary))
+        names = ", ".join(_quote_ident(conn, name) for name in columns)
+        conn.execute(text(f'INSERT INTO "monitored_sites__v7_tmp" ({names}) SELECT {names} FROM "monitored_sites"'))
+        conn.execute(text('DROP TABLE "monitored_sites"'))
+        conn.execute(text('ALTER TABLE "monitored_sites__v7_tmp" RENAME TO "monitored_sites"'))
+        if sequence is not None:
+            conn.execute(text("DELETE FROM sqlite_sequence WHERE name = 'monitored_sites'"))
+            conn.execute(text(
+                "INSERT INTO sqlite_sequence (name, seq) VALUES ('monitored_sites', :seq)"
+            ), {"seq": sequence})
+        for ddl in objects:
+            conn.execute(text(ddl))
+    else:
+        drop_column(conn, "monitored_sites", "notification_list_id")
+    conn.execute(text(f"DROP TABLE IF EXISTS {_quote_ident(conn, 'distribution_lists')}"))
+    if table_exists(conn, "schema_versions"):
+        conn.execute(text("DELETE FROM schema_versions WHERE version = 7"))
+
+
+def _upgrade_v7_to_v8(conn: Connection, inspector: Inspector) -> None:
+    """Add nullable development notification previews."""
+    _ = inspector
+    add_column(conn, "scan_executions", "notification_preview_subject", "VARCHAR(500) NULL", "VARCHAR(500) NULL")
+    add_column(conn, "scan_executions", "notification_preview_recipients", "JSON NULL", "TEXT NULL")
+    add_column(conn, "scan_executions", "notification_preview_html", "MEDIUMTEXT NULL", "TEXT NULL")
+
+
+def _downgrade_v8_to_v7(conn: Connection, inspector: Inspector) -> None:
+    """Remove development notification previews."""
+    _ = inspector
+    for column in ("notification_preview_html", "notification_preview_recipients", "notification_preview_subject"):
+        drop_column(conn, "scan_executions", column)
+    if table_exists(conn, "schema_versions"):
+        conn.execute(text("DELETE FROM schema_versions WHERE version = 8"))
+
+
 MIGRATIONS: list[MigrationRevision] = [
     MigrationRevision(
         version=2,
@@ -392,6 +501,18 @@ MIGRATIONS: list[MigrationRevision] = [
         description="Add fixed_pages JSON list to monitored_sites",
         upgrade=_upgrade_v5_to_v6,
         downgrade=_downgrade_v6_to_v5,
+    ),
+    MigrationRevision(
+        version=7,
+        description="Add distribution_lists table and monitored_sites.notification_list_id",
+        upgrade=_upgrade_v6_to_v7,
+        downgrade=_downgrade_v7_to_v6,
+    ),
+    MigrationRevision(
+        version=8,
+        description="Add development email notification preview columns to scan_executions",
+        upgrade=_upgrade_v7_to_v8,
+        downgrade=_downgrade_v8_to_v7,
     ),
 ]
 
@@ -516,8 +637,32 @@ def run_migrations(
             current_version = migration.version
 
         # Ensure any newly added tables in metadata also exist
-        Base.metadata.create_all(bind=conn)
+        tables = [
+            table for table in Base.metadata.sorted_tables
+            if target_version >= 7 or table.name != "distribution_lists"
+        ]
+        Base.metadata.create_all(bind=conn, tables=tables)
         return current_version
+
+
+@contextmanager
+def _downgrade_transaction(bind_engine: Engine) -> Iterator[Connection]:
+    with bind_engine.connect() as conn:
+        sqlite = conn.dialect.name == "sqlite"
+        foreign_keys_enabled = False
+        if sqlite:
+            foreign_keys_enabled = bool(conn.exec_driver_sql("PRAGMA foreign_keys").scalar())
+            conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
+            conn.commit()
+        try:
+            with conn.begin():
+                if sqlite:
+                    conn.exec_driver_sql("BEGIN")
+                yield conn
+        finally:
+            if sqlite and foreign_keys_enabled:
+                conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+                conn.commit()
 
 
 def downgrade_migrations(
@@ -527,7 +672,7 @@ def downgrade_migrations(
     """Roll back applied migrations in descending order down to target_version."""
     bind_engine = target_engine or engine
 
-    with bind_engine.begin() as conn:
+    with _downgrade_transaction(bind_engine) as conn:
         if not table_exists(conn, "schema_versions"):
             raise RuntimeError("Table 'schema_versions' does not exist; cannot downgrade.")
 

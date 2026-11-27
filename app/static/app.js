@@ -1,5 +1,5 @@
 /**
- * OGS Web Integrity Sentinel (v2.4.0) - Alpine.js SPA Controller
+ * OGS Web Integrity Sentinel (v2.7.0) - Alpine.js SPA Controller
  * Consumes exclusively /api/v1/* endpoints.
  */
 function sentinelApp() {
@@ -8,6 +8,16 @@ function sentinelApp() {
     authLoading: true,
     authError: null,
     view: "dashboard", // 'dashboard' | 'history' | 'scan_detail'
+    activeView: "dashboard",
+    distributionLists: [],
+    editingDistributionListId: null,
+    distributionListForm: { name: "", description: "", recipients_text: "" },
+    savingDistributionList: false,
+    emailPreviewModalOpen: false,
+    emailPreview: null,
+    shownPreviewScanIds: [],
+    pendingPreviewScanIds: [],
+    loadingEmailPreview: false,
 
     sites: [],
     selectedSite: null,
@@ -55,6 +65,7 @@ function sentinelApp() {
       scan_interval_minutes: 60,
       max_pages: 15,
       fixed_pages_text: "",
+      notification_list_id: "",
       crawl_depth: 2,
       diff_threshold: 2.0,
     },
@@ -136,13 +147,42 @@ function sentinelApp() {
     },
 
     async init() {
-      if (new URLSearchParams(window.location.search).get("auth_error") === "unauthorized_role") {
+      try {
+        const shown = JSON.parse(sessionStorage.getItem("sentinelShownPreviewScanIds") || "[]");
+        if (Array.isArray(shown)) this.shownPreviewScanIds = shown.filter(Number.isInteger);
+      } catch (err) {
+        console.warn("Impossibile leggere le anteprime già visualizzate:", err);
+      }
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("auth_error") === "unauthorized_role") {
         this.authError = "unauthorized_role";
+        sessionStorage.removeItem("sentinelScanLink");
         window.history.replaceState({}, document.title, window.location.pathname);
+      }
+      const siteId = params.get("site_id");
+      const scanId = params.get("scan_id");
+      if (/^[1-9]\d*$/.test(siteId || "") && /^[1-9]\d*$/.test(scanId || "")) {
+        sessionStorage.setItem("sentinelScanLink", JSON.stringify({ siteId, scanId }));
       }
       await this.fetchCurrentUser();
       if (this.user) {
-        await Promise.all([this.loadLocales(), this.loadSites()]);
+        await Promise.all([this.loadLocales(), this.loadSites(), this.loadDistributionLists()]);
+        const savedLink = sessionStorage.getItem("sentinelScanLink");
+        if (savedLink) {
+          sessionStorage.removeItem("sentinelScanLink");
+          window.history.replaceState({}, document.title, window.location.pathname);
+          try {
+            const link = JSON.parse(savedLink);
+            const [site, scan] = await Promise.all([
+              this.apiFetch(`/api/v1/sites/${encodeURIComponent(link.siteId)}`),
+              this.apiFetch(`/api/v1/scans/${encodeURIComponent(link.scanId)}`),
+            ]);
+            if (scan.site_id !== site.id) throw new Error("La scansione non appartiene al sito indicato.");
+            await this.openScanDetail(scan.id, site);
+          } catch (err) {
+            this.notify(`Impossibile aprire la scansione: ${err.message}`, "error");
+          }
+        }
       }
     },
 
@@ -171,6 +211,11 @@ function sentinelApp() {
           );
           this.selectedSite = await this.apiFetch(`/api/v1/sites/${this.selectedSite.id}`);
           this.syncScanPolling();
+          for (const item of this.scanHistory.items) {
+            if (item.status === "COMPLETED" && item.has_notification_preview) {
+              await this.openEmailPreview(item.id);
+            }
+          }
         } catch (err) {
           this.stopPolling();
           this.notify(err.message, "error");
@@ -219,7 +264,9 @@ function sentinelApp() {
         let errDetail = `Errore HTTP ${response.status}`;
         if (contentType.includes("application/json")) {
           const errJson = await response.json();
-          errDetail = errJson.detail || errDetail;
+          errDetail = Array.isArray(errJson.detail)
+            ? errJson.detail.map((item) => item.msg || String(item)).join("; ")
+            : (errJson.detail || errDetail);
         }
         if (response.status === 403 &&
             errDetail === "Accesso negato: nessun ruolo applicativo assegnato all'utente.") {
@@ -267,6 +314,7 @@ function sentinelApp() {
 
     async goDashboard() {
       this.stopPolling();
+      this.activeView = "dashboard";
       this.view = "dashboard";
       this.selectedPageResult = null;
       await this.loadSites();
@@ -285,15 +333,144 @@ function sentinelApp() {
 
     async loadSites() {
       try {
+        const previous = new Map(this.sites.map((site) => [site.id, site]));
         this.sites = await this.apiFetch("/api/v1/sites");
         this.syncScanPolling();
+        for (const site of this.sites) {
+          const old = previous.get(site.id);
+          if (old && site.last_scan_status === "COMPLETED" && site.last_scan_has_notification_preview &&
+              (old.last_scan_status === "RUNNING" || old.last_scan_id !== site.last_scan_id ||
+               !old.last_scan_has_notification_preview)) {
+            await this.openEmailPreview(site.last_scan_id);
+          }
+        }
       } catch (err) {
         this.notify(err.message, "error");
       }
     },
 
+    hasShownEmailPreview(scanId) {
+      return this.shownPreviewScanIds.includes(Number(scanId));
+    },
+
+    markEmailPreviewShown(scanId) {
+      this.shownPreviewScanIds.push(Number(scanId));
+      try {
+        sessionStorage.setItem("sentinelShownPreviewScanIds", JSON.stringify(this.shownPreviewScanIds));
+      } catch (err) {
+        console.warn("Impossibile salvare le anteprime visualizzate:", err);
+      }
+    },
+
+    async openEmailPreview(scanId) {
+      const id = Number(scanId);
+      if (!Number.isInteger(id) || id < 1 || this.hasShownEmailPreview(id) ||
+          this.pendingPreviewScanIds.includes(id)) return;
+      this.pendingPreviewScanIds.push(id);
+      await this.showNextEmailPreview();
+    },
+
+    async showNextEmailPreview() {
+      if (this.emailPreviewModalOpen || this.loadingEmailPreview) return;
+      this.loadingEmailPreview = true;
+      try {
+        while (this.pendingPreviewScanIds.length > 0) {
+          const id = this.pendingPreviewScanIds.shift();
+          if (this.hasShownEmailPreview(id)) continue;
+          try {
+            this.emailPreview = await this.apiFetch(`/api/v1/scans/${id}/notification-preview`);
+            this.emailPreviewModalOpen = true;
+            this.markEmailPreviewShown(id);
+            break;
+          } catch (err) {
+            this.notify(`Impossibile aprire l'anteprima della scansione #${id}: ${err.message}`, "error");
+          }
+        }
+      } finally {
+        this.loadingEmailPreview = false;
+      }
+    },
+
+    async closeEmailPreviewModal() {
+      this.emailPreviewModalOpen = false;
+      this.emailPreview = null;
+      await this.showNextEmailPreview();
+    },
+
+    async loadDistributionLists() {
+      try {
+        this.distributionLists = await this.apiFetch("/api/v1/distribution-lists");
+      } catch (err) {
+        this.notify(err.message, "error");
+      }
+    },
+
+    async openGeneralSettings() {
+      this.stopPolling();
+      this.activeView = "settings";
+      this.resetDistributionListForm();
+      await this.loadDistributionLists();
+    },
+
+    async backToDashboard() {
+      this.activeView = "dashboard";
+      await this.goDashboard();
+    },
+
+    resetDistributionListForm() {
+      this.editingDistributionListId = null;
+      this.distributionListForm = { name: "", description: "", recipients_text: "" };
+    },
+
+    editDistributionList(list) {
+      this.editingDistributionListId = list.id;
+      this.distributionListForm = {
+        name: list.name,
+        description: list.description,
+        recipients_text: list.recipients.join("\n"),
+      };
+    },
+
+    async saveDistributionList() {
+      this.savingDistributionList = true;
+      const payload = {
+        name: this.distributionListForm.name.trim(),
+        description: this.distributionListForm.description.trim(),
+        recipients: this.distributionListForm.recipients_text.split(/[\n,]+/)
+          .map((item) => item.trim()).filter(Boolean),
+      };
+      try {
+        const id = this.editingDistributionListId;
+        await this.apiFetch(id ? `/api/v1/distribution-lists/${id}` : "/api/v1/distribution-lists", {
+          method: id ? "PATCH" : "POST", body: JSON.stringify(payload),
+        });
+        this.resetDistributionListForm();
+        await this.loadDistributionLists();
+        this.notify("Lista di distribuzione salvata.", "success");
+      } catch (err) {
+        this.notify(err.message, "error");
+      } finally {
+        this.savingDistributionList = false;
+      }
+    },
+
+    async deleteDistributionList(list) {
+      if (list.in_use) return;
+      if (!confirm(`Confermi l'eliminazione della lista "${list.name}"?`)) return;
+      try {
+        await this.apiFetch(`/api/v1/distribution-lists/${list.id}`, { method: "DELETE" });
+        if (this.editingDistributionListId === list.id) this.resetDistributionListForm();
+        await this.loadDistributionLists();
+        this.notify("Lista di distribuzione eliminata.", "info");
+      } catch (err) {
+        this.notify(err.message, "error");
+        await this.loadDistributionLists();
+      }
+    },
+
     async openSiteModal(site) {
       this.localeSearch = "";
+      await this.loadDistributionLists();
       if (!this.availableLocales || this.availableLocales.length <= 2) {
         await this.loadLocales();
       }
@@ -322,6 +499,7 @@ function sentinelApp() {
           scan_interval_minutes: Number(site.scan_interval_minutes ?? 60),
           max_pages: Number(site.max_pages ?? 15),
           fixed_pages_text: Array.isArray(site.fixed_pages) ? site.fixed_pages.join("\n") : "",
+          notification_list_id: site.notification_list_id ? String(site.notification_list_id) : "",
           crawl_depth: Number(site.crawl_depth ?? 2),
           diff_threshold: Number(site.diff_threshold ?? 2.0),
         });
@@ -348,6 +526,7 @@ function sentinelApp() {
               scan_interval_minutes: Number(freshSite.scan_interval_minutes ?? 60),
               max_pages: Number(freshSite.max_pages ?? 15),
               fixed_pages_text: Array.isArray(freshSite.fixed_pages) ? freshSite.fixed_pages.join("\n") : "",
+              notification_list_id: freshSite.notification_list_id ? String(freshSite.notification_list_id) : "",
               crawl_depth: Number(freshSite.crawl_depth ?? 2),
               diff_threshold: Number(freshSite.diff_threshold ?? 2.0),
             });
@@ -375,6 +554,7 @@ function sentinelApp() {
           scan_interval_minutes: 60,
           max_pages: 15,
           fixed_pages_text: "",
+          notification_list_id: "",
           crawl_depth: 2,
           diff_threshold: 2.0,
         });
@@ -400,6 +580,7 @@ function sentinelApp() {
           .split(/\r?\n/)
           .map((line) => line.trim())
           .filter((line) => line.length > 0),
+        notification_list_id: this.siteForm.notification_list_id ? Number(this.siteForm.notification_list_id) : null,
         crawl_depth: Number(this.siteForm.crawl_depth),
         diff_threshold: Number(this.siteForm.diff_threshold),
       };
@@ -568,6 +749,9 @@ function sentinelApp() {
           if (updatedRow) {
             this.selectedPageResult = updatedRow;
           }
+        }
+        if (data.status === "COMPLETED" && data.has_notification_preview) {
+          await this.openEmailPreview(data.id);
         }
       } catch (err) {
         this.stopPolling();

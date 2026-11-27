@@ -3,7 +3,7 @@
 from collections.abc import Generator
 from typing import Any
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -20,11 +20,18 @@ def build_engine(database_url: str | None = None) -> Engine:
     url = database_url or settings.DATABASE_URL
 
     if url.startswith("sqlite"):
-        return create_engine(
+        sqlite_engine = create_engine(
             url,
             connect_args={"check_same_thread": False},
             pool_pre_ping=True,
         )
+        @event.listens_for(sqlite_engine, "connect")
+        def enable_foreign_keys(dbapi_connection: Any, _: Any) -> None:
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
+        return sqlite_engine
 
     engine_kwargs: dict[str, Any] = {
         "pool_pre_ping": True,

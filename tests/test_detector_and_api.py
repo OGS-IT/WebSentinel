@@ -1,4 +1,4 @@
-"""Unit and integration tests for v2.5.0 migrations (v6), crawling, and APIs."""
+"""Unit and integration tests for migrations, crawling, notifications, and APIs."""
 
 import asyncio
 import base64
@@ -9,10 +9,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 from PIL import Image
 from sqlalchemy import func, inspect, select, text
-from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, sessionmaker
 from itsdangerous import TimestampSigner
 
 from app.core.config import Settings
@@ -26,26 +28,29 @@ from app.core.locales import (
 )
 from app.core.migrations import (
     TARGET_SCHEMA_VERSION,
+    _upgrade_v6_to_v7,
+    _upgrade_v7_to_v8,
     downgrade_migrations,
     get_current_schema_version,
     run_migrations,
 )
 from app.core.security import AuthenticatedUser, extract_entra_roles
 from app.models.domain import (
+    DistributionList,
     MonitoredSite,
     PageBaseline,
     ScanExecution,
     ScanPageResult,
     utcnow,
 )
-from app.services import crawler, scanner_service
+from app.services import crawler, email_notifier, scanner_service
 from app.services.crawler import (
     CrawledPageArtifact,
     normalize_html_content,
     select_scan_languages,
 )
-from app.services.detector import evaluate_page_against_baseline
-from app.services.llm_analyzer import analyze_with_qwen
+from app.services.detector import HeuristicEvaluation, evaluate_page_against_baseline
+from app.services.llm_analyzer import LLMSemanticAnalysis, analyze_with_qwen
 
 
 def _write_dummy_png(path: Path, color: tuple[int, int, int]) -> None:
@@ -215,15 +220,15 @@ def test_locales_catalog_completeness_and_helpers() -> None:
     assert is_supported_locale("") is False
 
 
-def test_schema_migrations_v1_to_v6_and_downgrade(tmp_path: Path) -> None:
-    assert TARGET_SCHEMA_VERSION == 6
+def test_schema_migrations_v1_to_v8_and_downgrade(tmp_path: Path) -> None:
+    assert TARGET_SCHEMA_VERSION == 8
 
     # 1. Fresh empty database creates and stamps the latest schema.
     fresh_db_url = f"sqlite:///{(tmp_path / 'fresh.db').as_posix()}"
     fresh_engine = build_engine(fresh_db_url)
     final_ver = run_migrations(fresh_engine)
     assert final_ver == TARGET_SCHEMA_VERSION
-    assert get_current_schema_version(fresh_engine) == 6
+    assert get_current_schema_version(fresh_engine) == 8
     with fresh_engine.connect() as conn:
         cols = {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
         assert "context_description" in cols
@@ -231,8 +236,26 @@ def test_schema_migrations_v1_to_v6_and_downgrade(tmp_path: Path) -> None:
         assert "static_language" in cols
         assert "random_languages_count" in cols
         assert "fixed_pages" in cols
+        assert "notification_list_id" in cols
+        assert "distribution_lists" in inspect(conn).get_table_names()
         scan_cols = {c["name"] for c in inspect(conn).get_columns("scan_executions")}
         assert "cancel_requested" in scan_cols
+        assert {"notification_preview_subject", "notification_preview_recipients", "notification_preview_html"} <= scan_cols
+    with Session(fresh_engine) as session:
+        dl = DistributionList(name="SOC", recipients=["soc@ogs.it"])
+        site = MonitoredSite(name="Fresh portal", root_url="https://fresh.ogs.it", notification_list=dl)
+        session.add(site)
+        session.flush()
+        session.add(ScanExecution(site_id=site.id, status="COMPLETED"))
+        session.commit()
+    assert downgrade_migrations(fresh_engine, target_version=6) == 6
+    with fresh_engine.connect() as conn:
+        assert "notification_list_id" not in {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
+        assert "distribution_lists" not in inspect(conn).get_table_names()
+        assert conn.execute(text("SELECT name FROM monitored_sites")).scalar_one() == "Fresh portal"
+        assert conn.execute(text("SELECT COUNT(*) FROM scan_executions")).scalar_one() == 1
+        assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+        assert any(index["unique"] for index in inspect(conn).get_indexes("monitored_sites"))
     fresh_engine.dispose()
 
     # 2. A legacy v1 database upgrades incrementally through v5 and v6.
@@ -263,6 +286,11 @@ def test_schema_migrations_v1_to_v6_and_downgrade(tmp_path: Path) -> None:
                 "VALUES ('OGS v1 Portal', 'https://v1.ogs.it', '2026-03-01 00:00:00')"
             )
         )
+        conn.execute(text(
+            "INSERT INTO monitored_sites (id, name, root_url, created_at) "
+            "VALUES (90, 'Removed', 'https://removed.ogs.it', '2026-03-01 00:00:00')"
+        ))
+        conn.execute(text("DELETE FROM monitored_sites WHERE id = 90"))
         conn.execute(
             text(
                 """
@@ -279,9 +307,12 @@ def test_schema_migrations_v1_to_v6_and_downgrade(tmp_path: Path) -> None:
         )
 
     assert run_migrations(v1_engine, target_version=5) == 5
-    assert run_migrations(v1_engine) == 6
-    assert get_current_schema_version(v1_engine) == 6
-    assert run_migrations(v1_engine) == 6
+    assert run_migrations(v1_engine) == 8
+    assert get_current_schema_version(v1_engine) == 8
+    assert run_migrations(v1_engine) == 8
+    with v1_engine.begin() as conn:
+        _upgrade_v6_to_v7(conn, inspect(conn))
+        _upgrade_v7_to_v8(conn, inspect(conn))
 
     with v1_engine.connect() as conn:
         cols_v5 = {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
@@ -290,9 +321,16 @@ def test_schema_migrations_v1_to_v6_and_downgrade(tmp_path: Path) -> None:
         assert "static_language" in cols_v5
         assert "random_languages_count" in cols_v5
         assert "fixed_pages" in cols_v5
+        assert "notification_list_id" in cols_v5
+        assert "distribution_lists" in inspect(conn).get_table_names()
+        assert conn.execute(text("SELECT notification_list_id FROM monitored_sites WHERE id = 1")).scalar_one() is None
         assert "cancel_requested" in {
             c["name"] for c in inspect(conn).get_columns("scan_executions")
         }
+        assert {"notification_preview_subject", "notification_preview_recipients", "notification_preview_html"} <= {
+            c["name"] for c in inspect(conn).get_columns("scan_executions")
+        }
+        assert conn.execute(text("SELECT notification_preview_html FROM scan_executions WHERE id = 1")).scalar_one() is None
         row = conn.execute(
             text(
                 "SELECT static_language, random_languages_count "
@@ -309,7 +347,26 @@ def test_schema_migrations_v1_to_v6_and_downgrade(tmp_path: Path) -> None:
             text("SELECT cancel_requested FROM scan_executions WHERE id = 1")
         ).scalar_one() == 0
 
-    # 3. Downgrade v6 -> v5 preserves the cancellation flag and site data.
+    # 3. Downgrade v8 -> v7 removes only the preview columns.
+    assert downgrade_migrations(v1_engine, target_version=7) == 7
+    with v1_engine.connect() as conn:
+        assert not {"notification_preview_subject", "notification_preview_recipients", "notification_preview_html"} & {
+            c["name"] for c in inspect(conn).get_columns("scan_executions")
+        }
+        assert "distribution_lists" in inspect(conn).get_table_names()
+        assert conn.execute(text("SELECT status FROM scan_executions WHERE id = 1")).scalar_one() == "COMPLETED"
+    assert run_migrations(v1_engine) == 8
+
+    # Downgrade v7 -> v6 removes notification configuration without losing site data.
+    assert downgrade_migrations(v1_engine, target_version=6) == 6
+    with v1_engine.connect() as conn:
+        assert "notification_list_id" not in {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
+        assert "distribution_lists" not in inspect(conn).get_table_names()
+        assert "fixed_pages" in {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
+        assert conn.execute(text("SELECT seq FROM sqlite_sequence WHERE name = 'monitored_sites'")).scalar_one() == 90
+    assert run_migrations(v1_engine) == 8
+
+    # Downgrade v7 -> v5 preserves the cancellation flag and site data.
     assert downgrade_migrations(v1_engine, target_version=5) == 5
     with v1_engine.connect() as conn:
         assert "fixed_pages" not in {
@@ -319,7 +376,7 @@ def test_schema_migrations_v1_to_v6_and_downgrade(tmp_path: Path) -> None:
             c["name"] for c in inspect(conn).get_columns("scan_executions")
         }
         assert conn.execute(text("SELECT name FROM monitored_sites WHERE id = 1")).scalar_one() == "OGS v1 Portal"
-    assert run_migrations(v1_engine) == 6
+    assert run_migrations(v1_engine) == 8
 
     # Roll back through v4 and then all the way to v1.
     assert downgrade_migrations(v1_engine, target_version=4) == 4
@@ -329,7 +386,7 @@ def test_schema_migrations_v1_to_v6_and_downgrade(tmp_path: Path) -> None:
             c["name"] for c in inspect(conn).get_columns("scan_executions")
         }
 
-    assert run_migrations(v1_engine) == 6
+    assert run_migrations(v1_engine) == 8
     assert downgrade_migrations(v1_engine, target_version=1) == 1
     assert get_current_schema_version(v1_engine) == 1
     with v1_engine.connect() as conn:
@@ -849,14 +906,14 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
     test_settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Health check includes version 2.5.0
+    # Health check includes version 2.7.0
     health_resp = client.get("/health")
     assert health_resp.status_code == 200
-    assert health_resp.json()["version"] == "2.5.0"
+    assert health_resp.json()["version"] == "2.7.0"
 
     index_resp = client.get("/")
     assert index_resp.status_code == 200
-    assert "/static/app.js?v=2.4.0" in index_resp.text
+    assert "/static/app.js?v=2.7.0" in index_resp.text
 
     # GET /api/v1/sites/languages returns full catalog (must not collide with /{site_id})
     langs_resp = client.get("/api/v1/sites/languages")
@@ -1223,3 +1280,341 @@ def test_background_scan_honors_cancellation_and_cleans_stale_runs(
     assert scanner_service.cleanup_stale_running_scans(db_session) == 1
     db_session.refresh(stale_scan)
     assert stale_scan.status == "FAILED"
+
+
+def test_distribution_lists_crud_and_site_integrity(
+    client: TestClient, test_settings: Settings, db_session: Session,
+) -> None:
+    endpoint = "/api/v1/distribution-lists"
+    assert client.post(endpoint, json={"name": "  ", "recipients": ["x@ogs.it"]}).status_code == 422
+    assert client.post(endpoint, json={"name": "SOC", "recipients": ["not-an-email"]}).status_code == 422
+    assert client.post(endpoint, json={"name": "SOC", "recipients": []}).status_code == 422
+    created = client.post(endpoint, json={
+        "name": " SOC ", "description": " Security ",
+        "recipients": [" SOC@ogs.it ", "soc@ogs.it", "webmaster@ogs.it"],
+    })
+    assert created.status_code == 201
+    dl = created.json()
+    list_id = dl["id"]
+    assert dl["name"] == "SOC"
+    assert dl["description"] == "Security"
+    assert dl["recipients"] == ["soc@ogs.it", "webmaster@ogs.it"]
+    assert dl["sites_count"] == 0 and not dl["in_use"]
+    assert client.post(endpoint, json={"name": "SOC", "recipients": ["a@ogs.it"]}).status_code == 409
+    second = client.post(endpoint, json={"name": "Zeta", "recipients": ["a@ogs.it"]}).json()
+    assert client.patch(f"{endpoint}/{second['id']}", json={"name": "SOC"}).status_code == 409
+    updated = client.patch(f"{endpoint}/{list_id}", json={"recipients": [" New@ogs.it ", "new@ogs.it"]})
+    assert updated.status_code == 200 and updated.json()["recipients"] == ["new@ogs.it"]
+    assert client.patch(f"{endpoint}/{list_id}", json={"recipients": []}).status_code == 422
+    assert client.patch(f"{endpoint}/{list_id}", json={"name": None}).status_code == 422
+    assert client.post("/api/v1/sites", json={
+        "name": "Portale", "root_url": "https://notify.ogs.it", "notification_list_id": 999999,
+    }).status_code == 422
+    site_response = client.post("/api/v1/sites", json={
+        "name": "Portale", "root_url": "https://notify.ogs.it", "notification_list_id": list_id,
+    })
+    assert site_response.status_code == 201
+    site = site_response.json()
+    assert site["notification_list_name"] == "SOC"
+    assert client.patch(f"/api/v1/sites/{site['id']}", json={"notification_list_id": 999999}).status_code == 422
+    lists = client.get(endpoint).json()
+    assert [item["name"] for item in lists] == ["SOC", "Zeta"]
+    assert lists[0]["sites_count"] == 1 and lists[0]["in_use"]
+    assert client.delete(f"{endpoint}/{list_id}").status_code == 409
+    with pytest.raises(IntegrityError):
+        db_session.execute(text("DELETE FROM distribution_lists WHERE id = :id"), {"id": list_id})
+        db_session.commit()
+    db_session.rollback()
+    _set_signed_session_cookie(client, {"user": {"email": "viewer@ogs.it", "roles": ["Viewer"]}}, test_settings.SECRET_KEY)
+    assert client.get(endpoint).status_code == 200
+    assert client.patch(f"{endpoint}/{list_id}", json={"name": "Altro"}).status_code == 403
+    assert client.delete(f"{endpoint}/{second['id']}").status_code == 403
+    client.cookies.clear()
+    detached = client.patch(f"/api/v1/sites/{site['id']}", json={"notification_list_id": None})
+    assert detached.status_code == 200 and detached.json()["notification_list_id"] is None
+    assert detached.json()["notification_list_name"] is None
+    assert client.delete(f"{endpoint}/{list_id}").status_code == 204
+    assert client.delete(f"{endpoint}/{list_id}").status_code == 404
+
+
+@pytest.mark.parametrize("verdict", ["WARNING", "ALERT"])
+def test_notification_email_content_and_smtp(
+    verdict: str, test_settings: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    site = MonitoredSite(id=3, name="Portale <OGS>", root_url="https://ogs.it", static_language="it-IT")
+    scan = ScanExecution(
+        id=42, site_id=3, status="COMPLETED", overall_verdict=verdict,
+        triggered_by="manual", languages_used=["it-IT", "en-US"], pages_scanned=3,
+        started_at=utcnow(), finished_at=utcnow(),
+    )
+    anomalous = ScanPageResult(
+        page_url="https://ogs.it/anomaly", language="en-US", http_status=503,
+        heuristic_changed=True, diff_ratio=12.5, visual_diff_distance=8,
+        llm_verdict="DEFACED" if verdict == "ALERT" else "SUSPICIOUS",
+        llm_risk_score=90, llm_reasoning="<script>bad</script>", llm_anomalies=["malware"],
+    )
+    clean = ScanPageResult(page_url="https://ogs.it/clean", language="it-IT", heuristic_changed=False)
+    coherent = ScanPageResult(page_url="https://ogs.it/coherent", language="it-IT", heuristic_changed=True, llm_verdict="COHERENT")
+    heuristic = ScanPageResult(page_url="https://ogs.it/heuristic", language="it-IT", heuristic_changed=True)
+    cfg = test_settings.model_copy(update={
+        "ENVIRONMENT": "production",
+        "SMTP_HOST": "smtp.local", "SMTP_USE_TLS": True, "SMTP_USERNAME": "user",
+        "SMTP_PASSWORD": "password", "APP_PUBLIC_BASE_URL": "https://sentinel.ogs.it/",
+    })
+    server = MagicMock()
+    server.send_message.return_value = {}
+    smtp = MagicMock()
+    smtp.return_value.__enter__.return_value = server
+    monkeypatch.setattr(email_notifier.smtplib, "SMTP", smtp)
+    assert asyncio.run(email_notifier.send_scan_alert_email(site, scan, [anomalous, clean, coherent, heuristic], ["soc@ogs.it"], cfg))
+    smtp.assert_called_once_with("smtp.local", 25, timeout=20.0)
+    server.starttls.assert_called_once()
+    server.login.assert_called_once_with("user", "password")
+    message = server.send_message.call_args.args[0]
+    assert str(message["Subject"]) == f"Esito scansione {verdict} - Portale <OGS> - 2 pagine con difformità"
+    assert str(message["To"]) == "soc@ogs.it"
+    plain = message.get_body(preferencelist=("plain",)).get_content()
+    html = message.get_body(preferencelist=("html",)).get_content()
+    for token in ["#42", "Portale <OGS>", "https://ogs.it", str(scan.started_at), str(scan.finished_at),
+                  "manual", "it-IT, en-US", "3", "COMPLETED", verdict,
+                  "https://sentinel.ogs.it/?site_id=3&scan_id=42", "https://ogs.it/anomaly",
+                  "https://ogs.it/heuristic", "en-US (randomica)", "it-IT (statica di riferimento)",
+                  "503", "12.5%", "8", "90", "<script>bad</script>", "malware"]:
+        assert token in plain
+    assert "/clean" not in plain and "/coherent" not in plain
+    assert "&lt;script&gt;bad&lt;/script&gt;" in html and "<script>bad</script>" not in html
+    assert "site_id=3&amp;scan_id=42" in html
+    scan.overall_verdict = "CLEAN"
+    assert not asyncio.run(email_notifier.send_scan_alert_email(site, scan, [anomalous], ["soc@ogs.it"], cfg))
+    assert server.send_message.call_count == 1
+    scan.overall_verdict = verdict
+    assert not asyncio.run(email_notifier.send_scan_alert_email(site, scan, [anomalous], [], cfg))
+    assert not asyncio.run(email_notifier.send_scan_alert_email(site, scan, [anomalous], ["soc@ogs.it"], cfg.model_copy(update={"SMTP_HOST": ""})))
+    server.send_message.side_effect = OSError("SMTP unavailable")
+    assert not asyncio.run(email_notifier.send_scan_alert_email(site, scan, [anomalous], ["soc@ogs.it"], cfg))
+    server.send_message.side_effect = None
+    server.send_message.return_value = {"soc@ogs.it": (550, b"rejected")}
+    assert not asyncio.run(email_notifier.send_scan_alert_email(site, scan, [anomalous], ["soc@ogs.it"], cfg))
+
+
+def test_notification_uses_smtp_ssl(test_settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    site = MonitoredSite(id=1, name="Portal", root_url="https://ogs.it", static_language="en-US")
+    scan = ScanExecution(id=1, site_id=1, overall_verdict="WARNING", status="COMPLETED",
+                         languages_used=[], pages_scanned=0, triggered_by="api", started_at=utcnow())
+    server = MagicMock()
+    server.send_message.return_value = {}
+    smtp = MagicMock()
+    smtp.return_value.__enter__.return_value = server
+    monkeypatch.setattr(email_notifier.smtplib, "SMTP_SSL", smtp)
+    cfg = test_settings.model_copy(update={"ENVIRONMENT": "staging", "SMTP_HOST": "smtp.local", "SMTP_USE_SSL": True})
+    assert asyncio.run(email_notifier.send_scan_alert_email(site, scan, [], ["soc@ogs.it"], cfg))
+    smtp.assert_called_once()
+    server.starttls.assert_not_called()
+    assert not asyncio.run(email_notifier.send_scan_alert_email(
+        site, scan, [], ["soc@ogs.it"], cfg.model_copy(update={"SMTP_USE_TLS": True})
+    ))
+
+
+@pytest.mark.parametrize("verdict,expected", [("COHERENT", "CLEAN"), ("SUSPICIOUS", "WARNING"), ("DEFACED", "ALERT")])
+def test_background_scan_sends_only_completed_alerts(
+    verdict: str, expected: str, db_session: Session, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    dl = DistributionList(name="SOC", recipients=["soc@ogs.it"])
+    site = MonitoredSite(name="Portale", root_url="https://scan-email.ogs.it", notification_list=dl)
+    db_session.add(site)
+    db_session.commit()
+    scan = scanner_service.create_scan_execution(db_session, site)
+    scan_id = scan.id
+    artifact = _make_artifact(tmp_path, site.id, scan_id, "https://scan-email.ogs.it/page", "en-US", "<p>Example</p>")
+    monkeypatch.setattr(scanner_service, "SessionLocal", sessionmaker(bind=db_session.get_bind()))
+    monkeypatch.setattr(scanner_service, "crawl_site", AsyncMock(return_value=[artifact]))
+    monkeypatch.setattr(scanner_service, "evaluate_page_against_baseline", lambda **_: HeuristicEvaluation(
+        heuristic_changed=True, should_invoke_llm=True,
+    ))
+    monkeypatch.setattr(scanner_service, "analyze_with_qwen", AsyncMock(return_value=LLMSemanticAnalysis(
+        verdict=verdict, risk_score=50, reasoning="test", anomalies=[],
+    )))
+    send = AsyncMock(side_effect=RuntimeError("SMTP error") if expected == "ALERT" else None, return_value=True)
+    monkeypatch.setattr(scanner_service, "send_scan_alert_email", send)
+    asyncio.run(scanner_service.execute_scan_background(scan_id))
+    db_session.expire_all()
+    completed = db_session.get(ScanExecution, scan_id)
+    assert completed is not None and completed.status == "COMPLETED" and completed.overall_verdict == expected
+    if expected == "CLEAN":
+        send.assert_not_awaited()
+    else:
+        send.assert_awaited_once()
+        assert send.call_args.kwargs["recipients"] == ["soc@ogs.it"]
+        assert completed.status == "COMPLETED"
+        assert len(send.call_args.kwargs["page_results"]) == 1
+
+
+@pytest.mark.parametrize("environment", ["development", "staging", "production"])
+def test_smtp_environment_overrides_and_base_fallback(environment: str) -> None:
+    overrides = {
+        f"{environment.upper()}_SMTP_HOST": "",
+        f"{environment.upper()}_SMTP_PORT": 2525,
+        f"{environment.upper()}_SMTP_USERNAME": "env-user",
+        f"{environment.upper()}_SMTP_PASSWORD": "env-password",
+        f"{environment.upper()}_SMTP_USE_TLS": False,
+        f"{environment.upper()}_SMTP_USE_SSL": True,
+        f"{environment.upper()}_SMTP_TIMEOUT_SECONDS": 7.5,
+        f"{environment.upper()}_SMTP_FROM_EMAIL": "env@ogs.it",
+        f"{environment.upper()}_SMTP_FROM_NAME": "Env sender",
+    }
+    cfg = Settings(
+        _env_file=None, ENVIRONMENT=environment, SMTP_HOST="base-host",
+        SMTP_PORT=25, SMTP_USERNAME="base-user", SMTP_PASSWORD="base-password",
+        SMTP_USE_TLS=True, SMTP_USE_SSL=False, SMTP_TIMEOUT_SECONDS=20,
+        SMTP_FROM_EMAIL="base@ogs.it", SMTP_FROM_NAME="Base sender", **overrides,
+    )
+    for suffix in ("HOST", "PORT", "USERNAME", "PASSWORD", "USE_TLS", "USE_SSL",
+                   "TIMEOUT_SECONDS", "FROM_EMAIL", "FROM_NAME"):
+        assert getattr(cfg, f"SMTP_{suffix}") == overrides[f"{environment.upper()}_SMTP_{suffix}"]
+    fallback = Settings(
+        _env_file=None, ENVIRONMENT=environment, SMTP_HOST="base-host",
+        SMTP_PORT=2526, STAGING_SMTP_HOST="only-staging",
+        DEVELOPMENT_SMTP_HOST="only-development", PRODUCTION_SMTP_HOST="only-production",
+    )
+    assert fallback.SMTP_HOST == f"only-{environment}"
+    assert fallback.SMTP_PORT == 2526
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_smtp_uses_active_environment_settings(
+    environment: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = Settings(
+        _env_file=None, ENVIRONMENT=environment,
+        SMTP_HOST="base.invalid",
+        **{
+            f"{environment.upper()}_SMTP_HOST": "smtp.local",
+            f"{environment.upper()}_SMTP_PORT": 2525,
+            f"{environment.upper()}_SMTP_USE_TLS": True,
+            f"{environment.upper()}_SMTP_USERNAME": "env-user",
+            f"{environment.upper()}_SMTP_PASSWORD": "env-password",
+        },
+    )
+    site = MonitoredSite(id=1, name="Portal", root_url="https://ogs.it", static_language="en-US")
+    scan = ScanExecution(id=1, site_id=1, overall_verdict="WARNING", status="COMPLETED",
+                         languages_used=[], pages_scanned=0, triggered_by="api", started_at=utcnow())
+    server = MagicMock()
+    server.send_message.return_value = {}
+    smtp = MagicMock()
+    smtp.return_value.__enter__.return_value = server
+    monkeypatch.setattr(email_notifier.smtplib, "SMTP", smtp)
+    assert asyncio.run(email_notifier.send_scan_alert_email(site, scan, [], ["soc@ogs.it"], cfg))
+    smtp.assert_called_once_with("smtp.local", 2525, timeout=20.0)
+    server.starttls.assert_called_once()
+    server.login.assert_called_once_with("env-user", "env-password")
+    assert scan.notification_preview_html is None
+
+
+def test_notification_preview_markup_and_site_field_order(client: TestClient) -> None:
+    soup = BeautifulSoup(client.get("/").text, "html.parser")
+    form = soup.find("form", attrs={"@submit.prevent": "saveSite()"})
+    assert form is not None
+    fields = form.select("select, input, textarea")
+    reference = form.select_one("#site_static_language")
+    notification = form.select_one("#site_notification_list")
+    frequency = form.find("input", attrs={"x-model.number": "siteForm.scan_interval_minutes"})
+    assert reference is not None and notification is not None and frequency is not None
+    assert fields.index(reference) < fields.index(notification) < fields.index(frequency)
+    modal = soup.find("div", attrs={"x-show": "emailPreviewModalOpen && emailPreview"})
+    assert modal is not None
+    assert [button.get_text(strip=True) for button in modal.find_all("button")] == ["Chiudi"]
+    assert not modal.find(attrs={"@click.away": True}) and not modal.find(attrs={"@click.self": True})
+    iframe = modal.find("iframe")
+    assert iframe is not None and iframe.has_attr("sandbox") and iframe["sandbox"] in ("", [])
+
+
+def test_development_notification_without_recipients_does_not_create_preview(
+    test_settings: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = test_settings.model_copy(update={"ENVIRONMENT": "development", "SMTP_HOST": "smtp.local"})
+    site = MonitoredSite(id=1, name="Portal", root_url="https://ogs.it", static_language="en-US")
+    scan = ScanExecution(id=1, site_id=1, overall_verdict="WARNING", status="COMPLETED")
+    smtp = MagicMock()
+    smtp_ssl = MagicMock()
+    monkeypatch.setattr(email_notifier.smtplib, "SMTP", smtp)
+    monkeypatch.setattr(email_notifier.smtplib, "SMTP_SSL", smtp_ssl)
+    assert not asyncio.run(email_notifier.send_scan_alert_email(site, scan, [], [], cfg))
+    assert scan.notification_preview_html is None
+    smtp.assert_not_called()
+    smtp_ssl.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "llm_verdict,overall", [("COHERENT", "CLEAN"), ("SUSPICIOUS", "WARNING"), ("DEFACED", "ALERT")]
+)
+def test_development_preview_persisted_atomically_and_exposed_by_api(
+    llm_verdict: str, overall: str, client: TestClient, db_session: Session,
+    test_settings: Settings, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    site = MonitoredSite(
+        name="Preview portal", root_url="https://preview.ogs.it",
+        notification_list=DistributionList(name="Preview", recipients=["soc@ogs.it"]),
+    )
+    db_session.add(site)
+    db_session.commit()
+    scan = scanner_service.create_scan_execution(db_session, site)
+    scan_id, site_id = scan.id, site.id
+    artifact = _make_artifact(tmp_path, site_id, scan_id, "https://preview.ogs.it/page", "en-US", "<p>Example</p>")
+    session_factory = sessionmaker(bind=db_session.get_bind())
+    monkeypatch.setattr(scanner_service, "SessionLocal", session_factory)
+    cfg = test_settings.model_copy(update={"ENVIRONMENT": "development", "SMTP_HOST": "smtp.local"})
+    monkeypatch.setattr(scanner_service, "get_settings", lambda: cfg)
+    monkeypatch.setattr(scanner_service, "crawl_site", AsyncMock(return_value=[artifact]))
+    monkeypatch.setattr(scanner_service, "evaluate_page_against_baseline", lambda **_: HeuristicEvaluation(
+        heuristic_changed=True, should_invoke_llm=True,
+    ))
+    monkeypatch.setattr(scanner_service, "analyze_with_qwen", AsyncMock(return_value=LLMSemanticAnalysis(
+        verdict=llm_verdict, risk_score=60, reasoning="test", anomalies=["anomalia"],
+    )))
+    smtp = MagicMock()
+    smtp_ssl = MagicMock()
+    monkeypatch.setattr(email_notifier.smtplib, "SMTP", smtp)
+    monkeypatch.setattr(email_notifier.smtplib, "SMTP_SSL", smtp_ssl)
+    real_send = email_notifier.send_scan_alert_email
+
+    async def verify_atomic_notification(
+        *, site: MonitoredSite, scan: ScanExecution, page_results: list[ScanPageResult],
+        recipients: list[str], settings: Settings | None = None,
+    ) -> bool:
+        with session_factory() as other_db:
+            current = other_db.get(ScanExecution, scan_id)
+            assert current is not None and current.status == "RUNNING"
+        return await real_send(site, scan, page_results, recipients, settings)
+
+    monkeypatch.setattr(scanner_service, "send_scan_alert_email", verify_atomic_notification)
+    asyncio.run(scanner_service.execute_scan_background(scan_id))
+    db_session.expire_all()
+    completed = db_session.get(ScanExecution, scan_id)
+    assert completed is not None and completed.status == "COMPLETED" and completed.overall_verdict == overall
+    assert (completed.notification_preview_html is not None) is (overall != "CLEAN")
+    smtp.assert_not_called()
+    smtp_ssl.assert_not_called()
+
+    response = client.get(f"/api/v1/scans/{scan_id}/notification-preview")
+    detail = client.get(f"/api/v1/scans/{scan_id}").json()
+    history = client.get(f"/api/v1/sites/{site_id}/scans").json()
+    site_response = client.get(f"/api/v1/sites/{site_id}").json()
+    has_preview = overall != "CLEAN"
+    assert detail["has_notification_preview"] is has_preview
+    assert history["items"][0]["has_notification_preview"] is has_preview
+    assert site_response["last_scan_has_notification_preview"] is has_preview
+    if has_preview:
+        assert response.status_code == 200
+        preview = response.json()
+        assert preview["scan_id"] == scan_id and preview["site_id"] == site_id
+        assert preview["recipients"] == ["soc@ogs.it"]
+        assert overall in preview["subject"] and "Preview portal" in preview["subject"]
+        assert "https://preview.ogs.it/page" in preview["html_body"]
+        assert f"site_id={site_id}&amp;scan_id={scan_id}" in preview["html_body"]
+        assert preview["html_body"] == completed.notification_preview_html
+    else:
+        assert response.status_code == 404
+    assert client.get("/api/v1/scans/999999/notification-preview").status_code == 404
+    test_settings.DEV_AUTH_BYPASS = False
+    assert client.get(f"/api/v1/scans/{scan_id}/notification-preview").status_code == 401
