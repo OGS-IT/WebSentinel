@@ -1,4 +1,4 @@
-"""Unit and integration tests for v2.4.0 migrations (v6), crawling, and APIs."""
+"""Unit and integration tests for v2.5.0 migrations (v6), crawling, and APIs."""
 
 import asyncio
 import base64
@@ -687,6 +687,7 @@ def test_qwen_analyzer_passes_random_language_vs_static_baseline_mode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     captured_bodies: list[dict[str, object]] = []
+    captured_headers: list[dict[str, str]] = []
 
     class DummyAsyncClient:
         def __init__(self, *args, **kwargs) -> None:
@@ -700,6 +701,7 @@ def test_qwen_analyzer_passes_random_language_vs_static_baseline_mode(
 
         async def post(self, url: str, headers: dict[str, str], json: dict[str, object]) -> httpx.Response:
             captured_bodies.append(json)
+            captured_headers.append(headers)
             payload = {
                 "choices": [
                     {
@@ -743,6 +745,8 @@ def test_qwen_analyzer_passes_random_language_vs_static_baseline_mode(
 
     assert result.verdict == "COHERENT"
     assert len(captured_bodies) == 1
+    assert captured_headers[0]["Authorization"] == "Bearer sk-test-qwen-key"
+    assert captured_headers[0]["Content-Type"] == "application/json"
     messages = captured_bodies[0]["messages"]
     assert isinstance(messages, list)
     user_msg = str(messages[1]["content"])
@@ -751,16 +755,104 @@ def test_qwen_analyzer_passes_random_language_vs_static_baseline_mode(
     assert '"language_locale": "fr-FR"' in user_msg
 
 
+@pytest.mark.parametrize("api_key", ["", "   "])
+def test_qwen_analyzer_calls_endpoint_without_auth_header_when_api_key_empty(
+    monkeypatch: pytest.MonkeyPatch, api_key: str
+) -> None:
+    captured: list[tuple[str, dict[str, str]]] = []
+
+    class DummyAsyncClient:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        async def __aenter__(self) -> "DummyAsyncClient":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def post(
+            self, url: str, headers: dict[str, str], json: dict[str, object]
+        ) -> httpx.Response:
+            captured.append((url, headers))
+            return httpx.Response(
+                status_code=200,
+                json={
+                    "choices": [{
+                        "message": {
+                            "content": '{"verdict":"COHERENT","risk_score":8,"reasoning":"OK","anomalies":[]}'
+                        }
+                    }]
+                },
+                request=httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr("app.services.llm_analyzer.httpx.AsyncClient", DummyAsyncClient)
+    result = asyncio.run(
+        analyze_with_qwen(
+            site_name="OGS",
+            root_url="https://www.ogs.it",
+            page_url="https://www.ogs.it",
+            language="it-IT",
+            normalized_text="test",
+            diff_ratio=2.0,
+            visual_diff_distance=None,
+            new_external_domains=[],
+            settings=Settings(
+                QWEN_API_BASE_URL="  https://qwen.example.internal/v1/  ",
+                QWEN_API_KEY=api_key,
+            ),
+        )
+    )
+    assert captured == [(
+        "https://qwen.example.internal/v1/chat/completions",
+        {"Content-Type": "application/json"},
+    )]
+    assert result.verdict == "COHERENT"
+    assert result.risk_score == 8
+    assert result.reasoning == "OK"
+    assert result.anomalies == []
+
+
+@pytest.mark.parametrize("base_url", ["", "   "])
+def test_qwen_analyzer_returns_manual_review_when_base_url_is_missing(
+    monkeypatch: pytest.MonkeyPatch, base_url: str
+) -> None:
+    client = MagicMock()
+    monkeypatch.setattr("app.services.llm_analyzer.httpx.AsyncClient", client)
+    result = asyncio.run(
+        analyze_with_qwen(
+            site_name="OGS",
+            root_url="https://www.ogs.it",
+            page_url="https://www.ogs.it",
+            language="it-IT",
+            normalized_text="test",
+            diff_ratio=2.0,
+            visual_diff_distance=None,
+            new_external_domains=[],
+            settings=Settings(QWEN_API_BASE_URL=base_url, QWEN_API_KEY="key"),
+        )
+    )
+    client.assert_not_called()
+    assert result.verdict == "SUSPICIOUS"
+    assert result.risk_score == 60
+    assert result.reasoning == (
+        "Modifica euristica rilevata ma QWEN_API_BASE_URL non è configurata: "
+        "è richiesta revisione manuale da parte di un operatore OGS."
+    )
+    assert result.anomalies == ["QWEN_API_BASE_URL non configurata per la verifica semantica automatica"]
+
+
 def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approval_block(
     client: TestClient,
     db_session: Session,
     test_settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Health check includes version 2.4.0
+    # Health check includes version 2.5.0
     health_resp = client.get("/health")
     assert health_resp.status_code == 200
-    assert health_resp.json()["version"] == "2.4.0"
+    assert health_resp.json()["version"] == "2.5.0"
 
     index_resp = client.get("/")
     assert index_resp.status_code == 200

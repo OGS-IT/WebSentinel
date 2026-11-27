@@ -103,15 +103,17 @@ async def analyze_with_qwen(
     """Invoke Qwen LLM asynchronously to classify heuristic changes or potential cloaking."""
     cfg = settings or get_settings()
 
-    if not cfg.QWEN_API_KEY:
+    base_url = (cfg.QWEN_API_BASE_URL or "").strip()
+    if not base_url:
+        logger.warning("QWEN_API_BASE_URL is not configured; manual review is required.")
         return LLMSemanticAnalysis(
             verdict="SUSPICIOUS",
             risk_score=60,
             reasoning=(
-                "Modifica euristica rilevata ma QWEN_API_KEY non è configurata: "
+                "Modifica euristica rilevata ma QWEN_API_BASE_URL non è configurata: "
                 "è richiesta revisione manuale da parte di un operatore OGS."
             ),
-            anomalies=["QWEN_API_KEY non configurata per la verifica semantica automatica"],
+            anomalies=["QWEN_API_BASE_URL non configurata per la verifica semantica automatica"],
         )
 
     truncated_patch = (diff_patch_text or "")[:6000]
@@ -141,11 +143,11 @@ async def analyze_with_qwen(
         "current_normalized_text_and_external_links": truncated_text,
     }
 
-    endpoint = f"{cfg.QWEN_API_BASE_URL.rstrip('/')}/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {cfg.QWEN_API_KEY}",
-        "Content-Type": "application/json",
-    }
+    api_key = (cfg.QWEN_API_KEY or "").strip()
+    endpoint = f"{base_url.rstrip('/')}/chat/completions"
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     request_body = {
         "model": cfg.QWEN_MODEL_NAME,
         "temperature": 0.1,

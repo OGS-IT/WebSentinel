@@ -1,8 +1,13 @@
-# OGS Web Integrity Sentinel (v2.4.0)
+# OGS Web Integrity Sentinel (v2.5.0)
 
 Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale multi-lingua e verifica semantica contestuale tramite LLM per i portali web e le piattaforme operative dell'**OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)**.
 
 ---
+
+## Novità della Versione 2.5.0 (Schema DB v6)
+
+- `analyze_with_qwen` invia `POST /chat/completions` a `QWEN_API_BASE_URL` anche con `QWEN_API_KEY` vuota, omettendo l'header `Authorization`: sono così supportati gateway LLM interni/on-premise senza autenticazione Bearer.
+- Se `QWEN_API_BASE_URL` non è configurata, il risultato richiede una revisione manuale. Lo schema database rimane alla revisione **v6**, senza nuove migrazioni.
 
 ## Novità della Versione 2.4.0 (Schema DB v6)
 
