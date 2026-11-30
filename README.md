@@ -1,8 +1,12 @@
-# OGS Web Integrity Sentinel (v2.8.0)
+# OGS Web Integrity Sentinel (v2.8.1)
 
 Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale multi-lingua e verifica semantica contestuale tramite LLM per i portali web e le piattaforme operative dell'**OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)**.
 
 ---
+
+## Novità della Versione 2.8.1 (Schema DB v9)
+
+- Sostituito `datetime.UTC` con `datetime.timezone.utc` per la compatibilità con Python 3.10+; lo schema database rimane invariato alla versione v9.
 
 ## Novità della Versione 2.8.0 (Schema DB v9)
 

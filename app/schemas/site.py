@@ -1,6 +1,6 @@
 """Pydantic schemas for MonitoredSite CRUD, locale options, and scan trigger operations."""
 
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 
 from apscheduler.triggers.cron import CronTrigger
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
@@ -24,7 +24,7 @@ def _validate_cron_fields(
             minute=values[0], hour=values[1], day=values[2], month=values[3],
             day_of_week=values[4], timezone="UTC",
         )
-        next_fire = trigger.get_next_fire_time(None, datetime.now(UTC))
+        next_fire = trigger.get_next_fire_time(None, datetime.now(timezone.utc))
     except (ValueError, OverflowError, OSError) as exc:
         raise ValueError(f"Pianificazione cron non valida: {exc}") from exc
     if next_fire is None:

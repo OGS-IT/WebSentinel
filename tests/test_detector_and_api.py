@@ -4,7 +4,7 @@ import asyncio
 import base64
 import json
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -483,10 +483,10 @@ def test_cron_api_and_scheduler(client: TestClient, monkeypatch: pytest.MonkeyPa
             assert job is not None and isinstance(job.trigger, CronTrigger)
             assert str(job.trigger) == "cron[month='*', day='1,15', day_of_week='mon-fri', hour='8-18', minute='*/15']"
             assert str(job.trigger.timezone) == "UTC"
-            first = job.trigger.get_next_fire_time(None, datetime(2026, 6, 15, 8, 1, tzinfo=UTC))
-            assert first == datetime(2026, 6, 15, 8, 15, tzinfo=UTC)
-            assert job.trigger.get_next_fire_time(None, datetime(2026, 8, 15, 8, 1, tzinfo=UTC)) == datetime(
-                2026, 9, 1, 8, 0, tzinfo=UTC
+            first = job.trigger.get_next_fire_time(None, datetime(2026, 6, 15, 8, 1, tzinfo=timezone.utc))
+            assert first == datetime(2026, 6, 15, 8, 15, tzinfo=timezone.utc)
+            assert job.trigger.get_next_fire_time(None, datetime(2026, 8, 15, 8, 1, tzinfo=timezone.utc)) == datetime(
+                2026, 9, 1, 8, 0, tzinfo=timezone.utc
             )
             patch = client.patch(f"/api/v1/sites/{site_id}", json={"cron_hour": "9-17"})
             assert patch.status_code == 200 and patch.json()["cron_expression"] == "*/15 9-17 1,15 * mon-fri"
@@ -1021,14 +1021,14 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
     test_settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Health check includes version 2.8.0
+    # Health check includes version 2.8.1
     health_resp = client.get("/health")
     assert health_resp.status_code == 200
-    assert health_resp.json()["version"] == "2.8.0"
+    assert health_resp.json()["version"] == "2.8.1"
 
     index_resp = client.get("/")
     assert index_resp.status_code == 200
-    assert "/static/app.js?v=2.8.0" in index_resp.text
+    assert "/static/app.js?v=2.8.1" in index_resp.text
 
     # GET /api/v1/sites/languages returns full catalog (must not collide with /{site_id})
     langs_resp = client.get("/api/v1/sites/languages")
@@ -1903,7 +1903,7 @@ def test_notification_tables_are_complete_escaped_and_filter_discrepancies(
     [
         (None, datetime(2026, 1, 1), "—"),
         (datetime(2026, 1, 1), None, "—"),
-        (datetime(2026, 1, 1), datetime(2026, 1, 1, 0, 0, 59, 600000, tzinfo=UTC), "1m 0s"),
+        (datetime(2026, 1, 1), datetime(2026, 1, 1, 0, 0, 59, 600000, tzinfo=timezone.utc), "1m 0s"),
         (datetime(2026, 1, 1), datetime(2026, 1, 1, 1, 5, 10), "1h 05m 10s"),
         (datetime(2026, 1, 1), datetime(2025, 12, 31, 23, 59), "0s"),
     ],

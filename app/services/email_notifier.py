@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import smtplib
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from email.message import EmailMessage
 from email.utils import formataddr
 from html import escape
@@ -23,7 +23,7 @@ def filter_discrepant_page_results(page_results: list[ScanPageResult]) -> list[S
 
 
 def _normalize_utc(value: datetime) -> datetime:
-    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
 def _format_utc_timestamp(value: datetime | None) -> str:

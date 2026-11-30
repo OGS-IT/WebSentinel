@@ -1,6 +1,6 @@
 """SQLAlchemy 2.0 domain models compatible with MySQL 8+ and MariaDB 13+ (utf8mb4/InnoDB)."""
 
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import (
@@ -22,7 +22,7 @@ from app.core.database import Base
 
 def utcnow() -> datetime:
     """Return naive UTC datetime for consistent MySQL/MariaDB DATETIME storage."""
-    return datetime.now(UTC).replace(tzinfo=None)
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 MYSQL_TABLE_ARGS: dict[str, str] = {
