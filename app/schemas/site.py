@@ -1,8 +1,9 @@
 """Pydantic schemas for MonitoredSite CRUD, locale options, and scan trigger operations."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from apscheduler.triggers.cron import CronTrigger
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 
 from app.core.locales import (
     DEFAULT_RANDOM_LANGUAGES_COUNT,
@@ -10,6 +11,25 @@ from app.core.locales import (
     is_supported_locale,
 )
 from app.services.crawler import normalize_fixed_pages
+
+
+def _validate_cron_fields(
+    minute: str, hour: str, day: str, month: str, day_of_week: str,
+) -> tuple[str, str, str, str, str]:
+    values = tuple(value.strip() for value in (minute, hour, day, month, day_of_week))
+    if not all(values):
+        raise ValueError("I campi cron non possono essere vuoti.")
+    try:
+        trigger = CronTrigger(
+            minute=values[0], hour=values[1], day=values[2], month=values[3],
+            day_of_week=values[4], timezone="UTC",
+        )
+        next_fire = trigger.get_next_fire_time(None, datetime.now(UTC))
+    except (ValueError, OverflowError, OSError) as exc:
+        raise ValueError(f"Pianificazione cron non valida: {exc}") from exc
+    if next_fire is None:
+        raise ValueError("Pianificazione cron senza date di esecuzione valide.")
+    return values
 
 
 class LocaleOption(BaseModel):
@@ -33,12 +53,27 @@ class SiteBase(BaseModel):
     )
     evaluate_random_languages_with_llm: bool = Field(default=True)
     is_active: bool = Field(default=True)
-    scan_interval_minutes: int = Field(default=60, ge=5, le=10080)
+    scan_interval_minutes: int = Field(default=60, ge=1, le=10080)
+    cron_minute: str = Field(default="0", min_length=1, max_length=64)
+    cron_hour: str = Field(default="*", min_length=1, max_length=64)
+    cron_day: str = Field(default="*", min_length=1, max_length=64)
+    cron_month: str = Field(default="*", min_length=1, max_length=64)
+    cron_day_of_week: str = Field(default="*", min_length=1, max_length=64)
     max_pages: int = Field(default=15, ge=0, le=200)
     fixed_pages: list[str] = Field(default_factory=list, max_length=100)
     notification_list_id: int | None = Field(default=None, ge=1)
     crawl_depth: int = Field(default=2, ge=0, le=5)
     diff_threshold: float = Field(default=2.0, ge=0.0, le=100.0)
+
+    @field_validator("cron_minute", "cron_hour", "cron_day", "cron_month", "cron_day_of_week", mode="before")
+    @classmethod
+    def strip_cron_fields(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def validate_cron(self) -> "SiteBase":
+        _validate_cron_fields(self.cron_minute, self.cron_hour, self.cron_day, self.cron_month, self.cron_day_of_week)
+        return self
 
     @field_validator("root_url")
     @classmethod
@@ -76,12 +111,33 @@ class SiteUpdate(BaseModel):
     random_languages_count: int | None = Field(default=None, ge=0, le=50)
     evaluate_random_languages_with_llm: bool | None = None
     is_active: bool | None = None
-    scan_interval_minutes: int | None = Field(default=None, ge=5, le=10080)
+    scan_interval_minutes: int | None = Field(default=None, ge=1, le=10080)
+    cron_minute: str | None = Field(default=None, min_length=1, max_length=64)
+    cron_hour: str | None = Field(default=None, min_length=1, max_length=64)
+    cron_day: str | None = Field(default=None, min_length=1, max_length=64)
+    cron_month: str | None = Field(default=None, min_length=1, max_length=64)
+    cron_day_of_week: str | None = Field(default=None, min_length=1, max_length=64)
     max_pages: int | None = Field(default=None, ge=0, le=200)
     fixed_pages: list[str] | None = Field(default=None, max_length=100)
     notification_list_id: int | None = Field(default=None, ge=1)
     crawl_depth: int | None = Field(default=None, ge=0, le=5)
     diff_threshold: float | None = Field(default=None, ge=0.0, le=100.0)
+
+    @field_validator("cron_minute", "cron_hour", "cron_day", "cron_month", "cron_day_of_week", mode="before")
+    @classmethod
+    def strip_optional_cron_fields(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def validate_optional_cron(self) -> "SiteUpdate":
+        for field in ("cron_minute", "cron_hour", "cron_day", "cron_month", "cron_day_of_week"):
+            value = getattr(self, field)
+            if value is not None:
+                try:
+                    CronTrigger(**{field.removeprefix("cron_"): value})
+                except ValueError as exc:
+                    raise ValueError(f"Campo {field} non valido: {exc}") from exc
+        return self
 
     @field_validator("root_url")
     @classmethod
@@ -118,6 +174,11 @@ class SiteResponse(SiteBase):
     last_scan_has_notification_preview: bool = False
     last_overall_verdict: str | None = None
     last_pages_scanned: int | None = None
+
+    @computed_field
+    @property
+    def cron_expression(self) -> str:
+        return f"{self.cron_minute} {self.cron_hour} {self.cron_day} {self.cron_month} {self.cron_day_of_week}"
 
 
 class ScanTriggerResponse(BaseModel):

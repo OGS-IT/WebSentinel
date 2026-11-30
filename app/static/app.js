@@ -1,5 +1,5 @@
 /**
- * OGS Web Integrity Sentinel (v2.7.2) - Alpine.js SPA Controller
+ * OGS Web Integrity Sentinel (v2.8.0) - Alpine.js SPA Controller
  * Consumes exclusively /api/v1/* endpoints.
  */
 function sentinelApp() {
@@ -63,7 +63,11 @@ function sentinelApp() {
       random_languages_count: 2,
       evaluate_random_languages_with_llm: true,
       is_active: true,
-      scan_interval_minutes: 60,
+      cron_minute: "0",
+      cron_hour: "*",
+      cron_day: "*",
+      cron_month: "*",
+      cron_day_of_week: "*",
       max_pages: 15,
       fixed_pages_text: "",
       notification_list_id: "",
@@ -503,7 +507,11 @@ function sentinelApp() {
             site.is_active !== undefined && site.is_active !== null
               ? Boolean(site.is_active)
               : true,
-          scan_interval_minutes: Number(site.scan_interval_minutes ?? 60),
+          cron_minute: site.cron_minute || "0",
+          cron_hour: site.cron_hour || "*",
+          cron_day: site.cron_day || "*",
+          cron_month: site.cron_month || "*",
+          cron_day_of_week: site.cron_day_of_week || "*",
           max_pages: Number(site.max_pages ?? 15),
           fixed_pages_text: Array.isArray(site.fixed_pages) ? site.fixed_pages.join("\n") : "",
           notification_list_id: site.notification_list_id ? String(site.notification_list_id) : "",
@@ -530,7 +538,11 @@ function sentinelApp() {
                 freshSite.evaluate_random_languages_with_llm
               ),
               is_active: Boolean(freshSite.is_active),
-              scan_interval_minutes: Number(freshSite.scan_interval_minutes ?? 60),
+              cron_minute: freshSite.cron_minute || "0",
+              cron_hour: freshSite.cron_hour || "*",
+              cron_day: freshSite.cron_day || "*",
+              cron_month: freshSite.cron_month || "*",
+              cron_day_of_week: freshSite.cron_day_of_week || "*",
               max_pages: Number(freshSite.max_pages ?? 15),
               fixed_pages_text: Array.isArray(freshSite.fixed_pages) ? freshSite.fixed_pages.join("\n") : "",
               notification_list_id: freshSite.notification_list_id ? String(freshSite.notification_list_id) : "",
@@ -558,7 +570,11 @@ function sentinelApp() {
           random_languages_count: 2,
           evaluate_random_languages_with_llm: true,
           is_active: true,
-          scan_interval_minutes: 60,
+          cron_minute: "0",
+          cron_hour: "*",
+          cron_day: "*",
+          cron_month: "*",
+          cron_day_of_week: "*",
           max_pages: 15,
           fixed_pages_text: "",
           notification_list_id: "",
@@ -596,7 +612,11 @@ function sentinelApp() {
           this.siteForm.evaluate_random_languages_with_llm
         ),
         is_active: Boolean(this.siteForm.is_active),
-        scan_interval_minutes: Number(this.siteForm.scan_interval_minutes),
+        cron_minute: String(this.siteForm.cron_minute || "").trim(),
+        cron_hour: String(this.siteForm.cron_hour || "").trim(),
+        cron_day: String(this.siteForm.cron_day || "").trim(),
+        cron_month: String(this.siteForm.cron_month || "").trim(),
+        cron_day_of_week: String(this.siteForm.cron_day_of_week || "").trim(),
         max_pages: Number(this.siteForm.max_pages),
         fixed_pages: String(this.siteForm.fixed_pages_text || "")
           .split(/\r?\n/)

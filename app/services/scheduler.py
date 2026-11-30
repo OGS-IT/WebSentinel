@@ -3,7 +3,7 @@
 import logging
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from apscheduler.triggers.interval import IntervalTrigger
+from apscheduler.triggers.cron import CronTrigger
 from sqlalchemy import select
 
 from app.core.database import SessionLocal
@@ -58,13 +58,17 @@ class SentinelScheduler:
             return
         job_id = self._job_id(site.id)
         if not site.is_active:
-            if self.scheduler.get_job(job_id) is not None:
-                self.scheduler.remove_job(job_id)
+            self.remove_site_job(site.id)
             return
 
+        trigger = CronTrigger(
+            minute=site.cron_minute or "0", hour=site.cron_hour or "*",
+            day=site.cron_day or "*", month=site.cron_month or "*",
+            day_of_week=site.cron_day_of_week or "*", timezone=self.scheduler.timezone,
+        )
         self.scheduler.add_job(
             _scheduled_scan_job,
-            trigger=IntervalTrigger(minutes=site.scan_interval_minutes),
+            trigger=trigger,
             id=job_id,
             args=[site.id],
             replace_existing=True,

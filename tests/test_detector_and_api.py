@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from apscheduler.triggers.cron import CronTrigger
 from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -32,6 +33,7 @@ from app.core.migrations import (
     TARGET_SCHEMA_VERSION,
     _upgrade_v6_to_v7,
     _upgrade_v7_to_v8,
+    _upgrade_v8_to_v9,
     downgrade_migrations,
     get_current_schema_version,
     run_migrations,
@@ -52,6 +54,7 @@ from app.services.crawler import (
     select_scan_languages,
 )
 from app.services.detector import HeuristicEvaluation, evaluate_page_against_baseline
+from app.services.scheduler import SentinelScheduler
 from app.services.llm_analyzer import LLMSemanticAnalysis, analyze_with_qwen
 
 
@@ -222,15 +225,15 @@ def test_locales_catalog_completeness_and_helpers() -> None:
     assert is_supported_locale("") is False
 
 
-def test_schema_migrations_v1_to_v8_and_downgrade(tmp_path: Path) -> None:
-    assert TARGET_SCHEMA_VERSION == 8
+def test_schema_migrations_v1_to_v9_and_downgrade(tmp_path: Path) -> None:
+    assert TARGET_SCHEMA_VERSION == 9
 
     # 1. Fresh empty database creates and stamps the latest schema.
     fresh_db_url = f"sqlite:///{(tmp_path / 'fresh.db').as_posix()}"
     fresh_engine = build_engine(fresh_db_url)
     final_ver = run_migrations(fresh_engine)
     assert final_ver == TARGET_SCHEMA_VERSION
-    assert get_current_schema_version(fresh_engine) == 8
+    assert get_current_schema_version(fresh_engine) == 9
     with fresh_engine.connect() as conn:
         cols = {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
         assert "context_description" in cols
@@ -309,9 +312,9 @@ def test_schema_migrations_v1_to_v8_and_downgrade(tmp_path: Path) -> None:
         )
 
     assert run_migrations(v1_engine, target_version=5) == 5
-    assert run_migrations(v1_engine) == 8
-    assert get_current_schema_version(v1_engine) == 8
-    assert run_migrations(v1_engine) == 8
+    assert run_migrations(v1_engine) == 9
+    assert get_current_schema_version(v1_engine) == 9
+    assert run_migrations(v1_engine) == 9
     with v1_engine.begin() as conn:
         _upgrade_v6_to_v7(conn, inspect(conn))
         _upgrade_v7_to_v8(conn, inspect(conn))
@@ -357,7 +360,7 @@ def test_schema_migrations_v1_to_v8_and_downgrade(tmp_path: Path) -> None:
         }
         assert "distribution_lists" in inspect(conn).get_table_names()
         assert conn.execute(text("SELECT status FROM scan_executions WHERE id = 1")).scalar_one() == "COMPLETED"
-    assert run_migrations(v1_engine) == 8
+    assert run_migrations(v1_engine) == 9
 
     # Downgrade v7 -> v6 removes notification configuration without losing site data.
     assert downgrade_migrations(v1_engine, target_version=6) == 6
@@ -366,7 +369,7 @@ def test_schema_migrations_v1_to_v8_and_downgrade(tmp_path: Path) -> None:
         assert "distribution_lists" not in inspect(conn).get_table_names()
         assert "fixed_pages" in {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
         assert conn.execute(text("SELECT seq FROM sqlite_sequence WHERE name = 'monitored_sites'")).scalar_one() == 90
-    assert run_migrations(v1_engine) == 8
+    assert run_migrations(v1_engine) == 9
 
     # Downgrade v7 -> v5 preserves the cancellation flag and site data.
     assert downgrade_migrations(v1_engine, target_version=5) == 5
@@ -378,7 +381,7 @@ def test_schema_migrations_v1_to_v8_and_downgrade(tmp_path: Path) -> None:
             c["name"] for c in inspect(conn).get_columns("scan_executions")
         }
         assert conn.execute(text("SELECT name FROM monitored_sites WHERE id = 1")).scalar_one() == "OGS v1 Portal"
-    assert run_migrations(v1_engine) == 8
+    assert run_migrations(v1_engine) == 9
 
     # Roll back through v4 and then all the way to v1.
     assert downgrade_migrations(v1_engine, target_version=4) == 4
@@ -388,7 +391,7 @@ def test_schema_migrations_v1_to_v8_and_downgrade(tmp_path: Path) -> None:
             c["name"] for c in inspect(conn).get_columns("scan_executions")
         }
 
-    assert run_migrations(v1_engine) == 8
+    assert run_migrations(v1_engine) == 9
     assert downgrade_migrations(v1_engine, target_version=1) == 1
     assert downgrade_migrations(v1_engine, target_version=1) == 1
     assert get_current_schema_version(v1_engine) == 1
@@ -409,6 +412,115 @@ def test_schema_migrations_v1_to_v8_and_downgrade(tmp_path: Path) -> None:
         assert versions == [1]
 
     v1_engine.dispose()
+
+
+def test_cron_migration_backfill_and_rollback(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    engine = build_engine(f"sqlite:///{(tmp_path / 'cron.db').as_posix()}")
+    assert run_migrations(engine) == 9
+    with Session(engine) as session:
+        for interval in (15, 120, 60, 7, 1440, 0):
+            session.add(MonitoredSite(
+                name=f"Site {interval}", root_url=f"https://site-{interval}.example",
+                scan_interval_minutes=interval,
+            ))
+        session.commit()
+    assert downgrade_migrations(engine, target_version=8) == 8
+    assert downgrade_migrations(engine, target_version=8) == 8
+    fields = {"cron_minute", "cron_hour", "cron_day", "cron_month", "cron_day_of_week"}
+    with engine.connect() as conn:
+        assert not fields & {column["name"] for column in inspect(conn).get_columns("monitored_sites")}
+        assert conn.execute(text("SELECT COUNT(*) FROM monitored_sites")).scalar_one() == 6
+    assert run_migrations(engine) == 9
+    with engine.begin() as conn:
+        rows = conn.execute(text(
+            "SELECT scan_interval_minutes, cron_minute, cron_hour, cron_day, cron_month, cron_day_of_week "
+            "FROM monitored_sites"
+        )).all()
+        assert {row[0]: tuple(row[1:]) for row in rows} == {
+            15: ("*/15", "*", "*", "*", "*"),
+            120: ("0", "*/2", "*", "*", "*"),
+            60: ("0", "*", "*", "*", "*"),
+            7: ("0", "*", "*", "*", "*"),
+            1440: ("0", "*", "*", "*", "*"),
+            0: ("0", "*", "*", "*", "*"),
+        }
+        conn.execute(text("UPDATE monitored_sites SET cron_hour = '*' WHERE scan_interval_minutes = 120"))
+        _upgrade_v8_to_v9(conn, inspect(conn))
+        assert conn.execute(text(
+            "SELECT cron_hour FROM monitored_sites WHERE scan_interval_minutes = 120"
+        )).scalar_one() == "*"
+    assert "non rappresentabile" in caplog.text
+    assert run_migrations(engine) == 9
+    assert downgrade_migrations(engine, target_version=8) == 8
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT COUNT(*) FROM monitored_sites")).scalar_one() == 6
+        assert conn.execute(text("SELECT scan_interval_minutes FROM monitored_sites WHERE name = 'Site 15'")).scalar_one() == 15
+    assert downgrade_migrations(engine, target_version=1) == 1
+    assert downgrade_migrations(engine, target_version=1) == 1
+    engine.dispose()
+
+
+def test_cron_api_and_scheduler(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    scheduler = SentinelScheduler()
+    monkeypatch.setattr("app.api.v1.sites.sentinel_scheduler", scheduler)
+    cron = {
+        "cron_minute": " */15 ", "cron_hour": "8-18", "cron_day": "1,15",
+        "cron_month": "*", "cron_day_of_week": "mon-fri",
+    }
+
+    async def run() -> None:
+        scheduler.scheduler.start(paused=True)
+        try:
+            response = client.post("/api/v1/sites", json={
+                "name": "Cron portal", "root_url": "https://cron.example", **cron,
+            })
+            assert response.status_code == 201, response.text
+            data = response.json()
+            site_id = data["id"]
+            assert data["cron_expression"] == "*/15 8-18 1,15 * mon-fri"
+            job_id = scheduler._job_id(site_id)
+            job = scheduler.scheduler.get_job(job_id)
+            assert job is not None and isinstance(job.trigger, CronTrigger)
+            assert str(job.trigger) == "cron[month='*', day='1,15', day_of_week='mon-fri', hour='8-18', minute='*/15']"
+            assert str(job.trigger.timezone) == "UTC"
+            first = job.trigger.get_next_fire_time(None, datetime(2026, 6, 15, 8, 1, tzinfo=UTC))
+            assert first == datetime(2026, 6, 15, 8, 15, tzinfo=UTC)
+            assert job.trigger.get_next_fire_time(None, datetime(2026, 8, 15, 8, 1, tzinfo=UTC)) == datetime(
+                2026, 9, 1, 8, 0, tzinfo=UTC
+            )
+            patch = client.patch(f"/api/v1/sites/{site_id}", json={"cron_hour": "9-17"})
+            assert patch.status_code == 200 and patch.json()["cron_expression"] == "*/15 9-17 1,15 * mon-fri"
+            assert "hour='9-17'" in str(scheduler.scheduler.get_job(job_id).trigger)
+            for bad in ({"cron_minute": "75"}, {"cron_day_of_week": "invalid"}, {"cron_hour": " "},
+                        {"cron_day": "31", "cron_month": "2"}):
+                rejected = client.patch(f"/api/v1/sites/{site_id}", json=bad)
+                assert rejected.status_code == 422, rejected.text
+            assert client.get(f"/api/v1/sites/{site_id}").json()["cron_expression"] == "*/15 9-17 1,15 * mon-fri"
+            disabled = client.patch(f"/api/v1/sites/{site_id}", json={"is_active": False})
+            assert disabled.status_code == 200 and disabled.json()["cron_expression"] == "*/15 9-17 1,15 * mon-fri"
+            assert scheduler.scheduler.get_job(job_id) is None
+            enabled = client.patch(f"/api/v1/sites/{site_id}", json={"is_active": True})
+            assert enabled.status_code == 200 and scheduler.scheduler.get_job(job_id) is not None
+            for bad in ({"cron_minute": "75"}, {"cron_day_of_week": "invalid"},
+                        {"cron_day": "31", "cron_month": "2"}):
+                rejected = client.post("/api/v1/sites", json={
+                    "name": "Invalid cron", "root_url": "https://invalid-cron.example", **bad,
+                })
+                assert rejected.status_code == 422, rejected.text
+            default = client.post("/api/v1/sites", json={
+                "name": "Default cron", "root_url": "https://default-cron.example", "is_active": False,
+            })
+            assert default.status_code == 201 and default.json()["cron_expression"] == "0 * * * *"
+            leap = client.post("/api/v1/sites", json={
+                "name": "Leap cron", "root_url": "https://leap-cron.example", "is_active": False,
+                "cron_day": "29", "cron_month": "feb",
+            })
+            assert leap.status_code == 201
+        finally:
+            scheduler.scheduler.shutdown(wait=False)
+            await asyncio.sleep(0)
+
+    asyncio.run(run())
 
 
 def test_fixed_pages_crud_validation_and_root_change(client: TestClient) -> None:
@@ -909,14 +1021,14 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
     test_settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Health check includes version 2.7.2
+    # Health check includes version 2.8.0
     health_resp = client.get("/health")
     assert health_resp.status_code == 200
-    assert health_resp.json()["version"] == "2.7.2"
+    assert health_resp.json()["version"] == "2.8.0"
 
     index_resp = client.get("/")
     assert index_resp.status_code == 200
-    assert "/static/app.js?v=2.7.2" in index_resp.text
+    assert "/static/app.js?v=2.8.0" in index_resp.text
 
     # GET /api/v1/sites/languages returns full catalog (must not collide with /{site_id})
     langs_resp = client.get("/api/v1/sites/languages")
@@ -1541,11 +1653,16 @@ def test_notification_preview_markup_and_site_field_order(client: TestClient) ->
     ]
     assert [field.get("x-model") or field.get("x-model.number") for field in scan_tab.select("input, select")] == [
         "localeSearch", "siteForm.static_language", "siteForm.random_languages_count",
-        "siteForm.scan_interval_minutes", "siteForm.diff_threshold", "siteForm.max_pages",
+        "siteForm.cron_minute", "siteForm.cron_hour", "siteForm.cron_day",
+        "siteForm.cron_month", "siteForm.cron_day_of_week", "siteForm.diff_threshold", "siteForm.max_pages",
         "siteForm.crawl_depth", "siteForm.evaluate_random_languages_with_llm", "siteForm.is_active",
     ]
     for field_id in ("site_static_language", "site_random_languages_count", "site_eval_random_llm_chk", "site_active_chk"):
         assert scan_tab.select_one(f"#{field_id}") is not None
+    for field in ("minute", "hour", "day", "month", "day_of_week"):
+        cron_input = scan_tab.select_one(f"#site_cron_{field}")
+        assert cron_input is not None and cron_input.has_attr("required")
+    assert scan_tab.find(attrs={"x-model.number": "siteForm.scan_interval_minutes"}) is None
     checkbox_group = scan_tab.select_one("div.space-y-3")
     assert checkbox_group is not None
     assert checkbox_group.select_one("#site_eval_random_llm_chk") is not None

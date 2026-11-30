@@ -20,6 +20,7 @@ from app.schemas.site import (
     SiteCreate,
     SiteResponse,
     SiteUpdate,
+    _validate_cron_fields,
 )
 from app.services.crawler import normalize_fixed_pages
 from app.services.scanner_service import (
@@ -58,6 +59,11 @@ def _enrich_site_response(db: Session, site: MonitoredSite) -> SiteResponse:
         evaluate_random_languages_with_llm=bool(site.evaluate_random_languages_with_llm),
         is_active=bool(site.is_active),
         scan_interval_minutes=site.scan_interval_minutes,
+        cron_minute=str(site.cron_minute or "0").strip() or "0",
+        cron_hour=str(site.cron_hour or "*").strip() or "*",
+        cron_day=str(site.cron_day or "*").strip() or "*",
+        cron_month=str(site.cron_month or "*").strip() or "*",
+        cron_day_of_week=str(site.cron_day_of_week or "*").strip() or "*",
         max_pages=site.max_pages,
         fixed_pages=list(site.fixed_pages or []),
         notification_list_id=site.notification_list_id,
@@ -128,6 +134,11 @@ def create_site(
         evaluate_random_languages_with_llm=bool(payload.evaluate_random_languages_with_llm),
         is_active=bool(payload.is_active),
         scan_interval_minutes=payload.scan_interval_minutes,
+        cron_minute=payload.cron_minute,
+        cron_hour=payload.cron_hour,
+        cron_day=payload.cron_day,
+        cron_month=payload.cron_month,
+        cron_day_of_week=payload.cron_day_of_week,
         max_pages=payload.max_pages,
         fixed_pages=list(payload.fixed_pages),
         notification_list_id=payload.notification_list_id,
@@ -169,6 +180,14 @@ def update_site(
         )
 
     update_data = payload.model_dump(exclude_unset=True)
+    cron_fields = ("cron_minute", "cron_hour", "cron_day", "cron_month", "cron_day_of_week")
+    for field in cron_fields:
+        if field in update_data and update_data[field] is None:
+            del update_data[field]
+    try:
+        _validate_cron_fields(*(update_data.get(field, getattr(site, field)) for field in cron_fields))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     list_id = update_data.get("notification_list_id")
     if list_id is not None and db.get(DistributionList, list_id) is None:
         raise HTTPException(status_code=422, detail="Lista di distribuzione inesistente.")
@@ -192,7 +211,7 @@ def update_site(
                 detail=str(exc),
             ) from exc
     for field_name, value in update_data.items():
-        if field_name in {"name", "context_description", "static_language"}:
+        if field_name in {"name", "context_description", "static_language", *cron_fields}:
             if value is None:
                 continue
             value = str(value).strip()

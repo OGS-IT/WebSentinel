@@ -17,7 +17,7 @@ from app.models.domain import DistributionList, SchemaVersion, utcnow
 
 logger = logging.getLogger(__name__)
 
-TARGET_SCHEMA_VERSION: int = 8
+TARGET_SCHEMA_VERSION: int = 9
 BASELINE_V1_DESCRIPTION: str = "Baseline v1.0.0 schema"
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -471,6 +471,59 @@ def _downgrade_v8_to_v7(conn: Connection, inspector: Inspector) -> None:
         conn.execute(text("DELETE FROM schema_versions WHERE version = 8"))
 
 
+def _upgrade_v8_to_v9(conn: Connection, inspector: Inspector) -> None:
+    """Add cron fields and migrate representable legacy intervals."""
+    _ = inspector
+    fields = {
+        "cron_minute": "0", "cron_hour": "*", "cron_day": "*",
+        "cron_month": "*", "cron_day_of_week": "*",
+    }
+    for column, default in fields.items():
+        add_column(conn, "monitored_sites", column, f"VARCHAR(64) NOT NULL DEFAULT '{default}'")
+    if not table_exists(conn, "monitored_sites"):
+        return
+    for column, default in fields.items():
+        quoted = _quote_ident(conn, column)
+        conn.execute(
+            text(f"UPDATE monitored_sites SET {quoted} = :default WHERE {quoted} IS NULL OR TRIM({quoted}) = ''"),
+            {"default": default},
+        )
+    if not column_exists(conn, "monitored_sites", "scan_interval_minutes"):
+        return
+    if table_exists(conn, "schema_versions") and conn.execute(
+        text("SELECT 1 FROM schema_versions WHERE version = 9")
+    ).scalar():
+        return
+    rows = conn.execute(text(
+        "SELECT id, scan_interval_minutes FROM monitored_sites "
+        "WHERE cron_minute = '0' AND cron_hour = '*'"
+    )).all()
+    for site_id, interval in rows:
+        minute, hour = "0", "*"
+        if interval is not None and 0 < interval < 60 and 60 % interval == 0:
+            minute = f"*/{interval}"
+        elif interval is not None and 60 < interval < 1440 and interval % 60 == 0:
+            hour = f"*/{interval // 60}"
+        elif interval != 60:
+            logger.warning(
+                "Intervallo %s minuti del sito %s non rappresentabile: cron predefinito 0 * * * *.",
+                interval, site_id,
+            )
+        conn.execute(
+            text("UPDATE monitored_sites SET cron_minute = :minute, cron_hour = :hour WHERE id = :id"),
+            {"minute": minute, "hour": hour, "id": site_id},
+        )
+
+
+def _downgrade_v9_to_v8(conn: Connection, inspector: Inspector) -> None:
+    """Remove cron fields without dropping the legacy interval."""
+    _ = inspector
+    for column in ("cron_day_of_week", "cron_month", "cron_day", "cron_hour", "cron_minute"):
+        drop_column(conn, "monitored_sites", column)
+    if table_exists(conn, "schema_versions"):
+        conn.execute(text("DELETE FROM schema_versions WHERE version = 9"))
+
+
 MIGRATIONS: list[MigrationRevision] = [
     MigrationRevision(
         version=2,
@@ -513,6 +566,12 @@ MIGRATIONS: list[MigrationRevision] = [
         description="Add development email notification preview columns to scan_executions",
         upgrade=_upgrade_v7_to_v8,
         downgrade=_downgrade_v8_to_v7,
+    ),
+    MigrationRevision(
+        version=9,
+        description="Add cron scheduling fields to monitored_sites",
+        upgrade=_upgrade_v8_to_v9,
+        downgrade=_downgrade_v9_to_v8,
     ),
 ]
 

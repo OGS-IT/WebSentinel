@@ -1,8 +1,14 @@
-# OGS Web Integrity Sentinel (v2.7.2)
+# OGS Web Integrity Sentinel (v2.8.0)
 
 Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale multi-lingua e verifica semantica contestuale tramite LLM per i portali web e le piattaforme operative dell'**OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)**.
 
 ---
+
+## Novità della Versione 2.8.0 (Schema DB v9)
+
+- La pianificazione usa i cinque campi `cron_minute`, `cron_hour`, `cron_day`, `cron_month` e `cron_day_of_week`, con valori, liste, intervalli e periodicità `*/N`. Il default è `0 * * * *`; i job usano UTC. I giorni numerici vanno da 0 (lunedì) a 6 (domenica) e giorno del mese e giorno della settimana devono essere entrambi soddisfatti, come in APScheduler.
+- La migrazione `v8 -> v9` converte gli intervalli rappresentabili; gli altri usano `0 * * * *` e generano un avviso nei log. I nuovi cron sono allineati all'orologio e non all'istante di avvio del vecchio intervallo. Il rollback `v9 -> v8` rimuove i campi cron mantenendo `scan_interval_minutes`; eventuali modifiche cron non vengono convertite in intervalli.
+- Il flag `is_active` continua ad abilitare o disabilitare il job senza cancellare la configurazione cron. `scan_interval_minutes` rimane per compatibilità dati e API ma non determina più la pianificazione.
 
 ## Novità della Versione 2.7.2 (Schema DB v8)
 

@@ -93,6 +93,11 @@ class MonitoredSite(Base):
     scan_interval_minutes: Mapped[int] = mapped_column(
         Integer, default=60, nullable=False
     )
+    cron_minute: Mapped[str] = mapped_column(String(64), nullable=False, default="0")
+    cron_hour: Mapped[str] = mapped_column(String(64), nullable=False, default="*")
+    cron_day: Mapped[str] = mapped_column(String(64), nullable=False, default="*")
+    cron_month: Mapped[str] = mapped_column(String(64), nullable=False, default="*")
+    cron_day_of_week: Mapped[str] = mapped_column(String(64), nullable=False, default="*")
     max_pages: Mapped[int] = mapped_column(Integer, default=15, nullable=False)
     fixed_pages: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     notification_list_id: Mapped[int | None] = mapped_column(
