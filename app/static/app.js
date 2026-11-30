@@ -1,5 +1,5 @@
 /**
- * OGS Web Integrity Sentinel (v2.7.1) - Alpine.js SPA Controller
+ * OGS Web Integrity Sentinel (v2.7.2) - Alpine.js SPA Controller
  * Consumes exclusively /api/v1/* endpoints.
  */
 function sentinelApp() {
@@ -51,6 +51,7 @@ function sentinelApp() {
     pollTimer: null,
 
     siteModalOpen: false,
+    siteModalTab: "sito",
     editingSiteId: null,
     loadingSiteForm: false,
     savingSite: false,
@@ -474,6 +475,7 @@ function sentinelApp() {
     },
 
     async openSiteModal(site) {
+      this.siteModalTab = "sito";
       this.localeSearch = "";
       await this.loadDistributionLists();
       if (!this.availableLocales || this.availableLocales.length <= 2) {
@@ -564,6 +566,21 @@ function sentinelApp() {
           diff_threshold: 2.0,
         });
         this.siteModalOpen = true;
+      }
+    },
+
+    handleSiteFormInvalid(event) {
+      const control = event?.target;
+      const form = control?.form;
+      if (!form || form.querySelector(":invalid") !== control) return;
+      const tabContainer = control.closest?.("[data-site-tab]");
+      if (tabContainer && ["sito", "scansione"].includes(tabContainer.dataset.siteTab)) {
+        this.siteModalTab = tabContainer.dataset.siteTab;
+        // Native validation focuses synchronously, before Alpine updates x-show.
+        for (const panel of form.querySelectorAll("[data-site-tab]")) {
+          if (panel === tabContainer) panel.style.removeProperty("display");
+          else panel.style.display = "none";
+        }
       }
     },
 

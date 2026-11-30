@@ -13,6 +13,7 @@ import pytest
 from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 from PIL import Image
+from playwright.sync_api import sync_playwright
 from sqlalchemy import func, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
@@ -908,14 +909,14 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
     test_settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Health check includes version 2.7.1
+    # Health check includes version 2.7.2
     health_resp = client.get("/health")
     assert health_resp.status_code == 200
-    assert health_resp.json()["version"] == "2.7.1"
+    assert health_resp.json()["version"] == "2.7.2"
 
     index_resp = client.get("/")
     assert index_resp.status_code == 200
-    assert "/static/app.js?v=2.7.1" in index_resp.text
+    assert "/static/app.js?v=2.7.2" in index_resp.text
 
     # GET /api/v1/sites/languages returns full catalog (must not collide with /{site_id})
     langs_resp = client.get("/api/v1/sites/languages")
@@ -1518,12 +1519,38 @@ def test_notification_preview_markup_and_site_field_order(client: TestClient) ->
     soup = BeautifulSoup(client.get("/").text, "html.parser")
     form = soup.find("form", attrs={"@submit.prevent": "saveSite()"})
     assert form is not None
-    fields = form.select("select, input, textarea")
-    reference = form.select_one("#site_static_language")
-    notification = form.select_one("#site_notification_list")
-    frequency = form.find("input", attrs={"x-model.number": "siteForm.scan_interval_minutes"})
-    assert reference is not None and notification is not None and frequency is not None
-    assert fields.index(reference) < fields.index(notification) < fields.index(frequency)
+    assert form.get("@invalid.capture") == "handleSiteFormInvalid($event)"
+    overlay = soup.find("div", attrs={"x-show": "siteModalOpen"})
+    assert overlay is not None and {"items-start", "sm:items-center"} <= set(overlay["class"])
+    dialog = overlay.find("div", attrs={"@click.away": "siteModalOpen = false"})
+    assert dialog is not None and "my-auto" in dialog["class"]
+    tabs = overlay.select('[role="tablist"] [role="tab"]')
+    assert [(tab.get_text(strip=True), tab.get("@click")) for tab in tabs] == [
+        ("Sito", "siteModalTab = 'sito'"), ("Scansione", "siteModalTab = 'scansione'"),
+    ]
+    site_tab = form.select_one('div[data-site-tab="sito"]')
+    scan_tab = form.select_one('div[data-site-tab="scansione"]')
+    assert site_tab is not None and site_tab.get("x-show") == "siteModalTab === 'sito'"
+    assert scan_tab is not None and scan_tab.get("x-show") == "siteModalTab === 'scansione'"
+    assert [field.get("x-model") for field in site_tab.select("input, textarea, select")] == [
+        "siteForm.name", "siteForm.root_url", "siteForm.fixed_pages_text",
+        "siteForm.context_description", "siteForm.notification_list_id",
+    ]
+    assert [field.get("id") for field in site_tab.select("textarea, select")] == [
+        "site_fixed_pages", "site_context_description", "site_notification_list",
+    ]
+    assert [field.get("x-model") or field.get("x-model.number") for field in scan_tab.select("input, select")] == [
+        "localeSearch", "siteForm.static_language", "siteForm.random_languages_count",
+        "siteForm.scan_interval_minutes", "siteForm.diff_threshold", "siteForm.max_pages",
+        "siteForm.crawl_depth", "siteForm.evaluate_random_languages_with_llm", "siteForm.is_active",
+    ]
+    for field_id in ("site_static_language", "site_random_languages_count", "site_eval_random_llm_chk", "site_active_chk"):
+        assert scan_tab.select_one(f"#{field_id}") is not None
+    checkbox_group = scan_tab.select_one("div.space-y-3")
+    assert checkbox_group is not None
+    assert checkbox_group.select_one("#site_eval_random_llm_chk") is not None
+    assert checkbox_group.select_one("#site_active_chk") is not None
+    assert scan_tab.select_one("#site_notification_list") is None
     modal = soup.find("div", attrs={"x-show": "emailPreviewModalOpen && emailPreview"})
     assert modal is not None
     assert [button.get_text(strip=True) for button in modal.find_all("button")] == ["Chiudi"]
@@ -1534,6 +1561,43 @@ def test_notification_preview_markup_and_site_field_order(client: TestClient) ->
     assert iframe is not None and iframe.has_attr("sandbox") and iframe["sandbox"] in ("", [])
     assert iframe.get(":srcdoc") == "emailPreview.html_body"
     assert modal.find("template", attrs={"x-if": "!emailPreview || !emailPreview.html_body"})
+
+
+def test_site_form_native_validation_focuses_first_invalid_tab() -> None:
+    with sync_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Browser Chromium di Playwright non installato")
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_page()
+            page.set_content("""
+                <form>
+                  <div data-site-tab="sito"><input id="name" required></div>
+                  <div data-site-tab="scansione" style="display:none"><input id="count" type="number" min="0" required></div>
+                  <button type="submit">Salva</button>
+                </form>
+            """)
+            page.add_script_tag(path=str(Path(__file__).resolve().parents[1] / "app" / "static" / "app.js"))
+            page.evaluate("""
+                () => {
+                    window.app = sentinelApp();
+                    document.querySelector("form").addEventListener(
+                        "invalid", event => window.app.handleSiteFormInvalid(event), true
+                    );
+                }
+            """)
+            page.locator("#name").fill("Portale")
+            page.get_by_role("button", name="Salva").click()
+            assert page.evaluate("window.app.siteModalTab") == "scansione"
+            assert page.evaluate("document.activeElement.id") == "count"
+
+            page.locator("#count").fill("")
+            page.evaluate("document.querySelector('#name').value = ''")
+            page.get_by_role("button", name="Salva").click()
+            assert page.evaluate("window.app.siteModalTab") == "sito"
+            assert page.evaluate("document.activeElement.id") == "name"
+        finally:
+            browser.close()
 
 
 def test_development_notification_without_recipients_does_not_create_preview(

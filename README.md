@@ -1,8 +1,13 @@
-# OGS Web Integrity Sentinel (v2.7.1)
+# OGS Web Integrity Sentinel (v2.7.2)
 
 Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale multi-lingua e verifica semantica contestuale tramite LLM per i portali web e le piattaforme operative dell'**OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)**.
 
 ---
+
+## Novità della Versione 2.7.2 (Schema DB v8)
+
+- Le modali di aggiunta e modifica sito sono organizzate nei tab **Sito** e **Scansione**, con allineamento e scorrimento adattati ai viewport ridotti.
+- Il campo **Notifica a** si trova alla fine del tab **Sito**.
 
 ## Novità della Versione 2.7.1 (Schema DB v8)
 
