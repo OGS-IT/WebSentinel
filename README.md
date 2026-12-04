@@ -1,8 +1,13 @@
-# OGS Web Integrity Sentinel (v2.8.1)
+# OGS Web Integrity Sentinel (v2.8.2)
 
 Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale multi-lingua e verifica semantica contestuale tramite LLM per i portali web e le piattaforme operative dell'**OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)**.
 
 ---
+
+## Novità della Versione 2.8.2 (Schema DB v9)
+
+- Tier 1 invoca l'LLM quando `diff_ratio >= diff_threshold` oppure la distanza visiva pHash è `> 8`; il confronto inclusivo della soglia testuale e il trigger pHash si applicano anche alle lingue randomiche, indipendentemente da `evaluate_random_languages_with_llm`.
+- Un pHash oltre soglia attiva la revisione anche con testo normalizzato identico. I nuovi domini esterni continuano a seguire i trigger esistenti; nessuna modifica allo schema DB.
 
 ## Novità della Versione 2.8.1 (Schema DB v9)
 

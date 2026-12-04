@@ -76,6 +76,33 @@ def compute_visual_phash_distance(
         return None
 
 
+def _format_llm_trigger_reason(
+    *,
+    is_random_language: bool,
+    language: str,
+    reference_language: str,
+    diff_ratio: float,
+    diff_threshold: float,
+    visual_diff_distance: int | None,
+    new_external_domains: list[str],
+) -> str:
+    """Describe every active trigger, including random-language baseline context."""
+    detail_parts: list[str] = []
+    if is_random_language:
+        detail_parts.append(
+            f"random_language ({language}) vs static_baseline ({reference_language})"
+        )
+    if diff_ratio >= diff_threshold:
+        detail_parts.append(
+            f"diff_ratio ({diff_ratio:.2f}%) >= threshold ({diff_threshold:.2f}%)"
+        )
+    if visual_diff_distance is not None and visual_diff_distance > 8:
+        detail_parts.append(f"visual_diff_distance ({visual_diff_distance}) > 8")
+    if new_external_domains:
+        detail_parts.append(f"new_external_domains={new_external_domains}")
+    return "; ".join(detail_parts)
+
+
 def evaluate_page_against_baseline(
     db: Session,
     site: MonitoredSite,
@@ -117,7 +144,7 @@ def evaluate_page_against_baseline(
                 is_baseline_created=True,
                 heuristic_changed=False,
                 diff_ratio=0.0,
-                visual_diff_distance=0,
+                visual_diff_distance=None,
                 diff_patch_path=None,
                 diff_patch_text=None,
                 new_external_domains=[],
@@ -135,16 +162,32 @@ def evaluate_page_against_baseline(
         )
 
         if current_hash == baseline.content_hash:
+            diff_ratio = 0.0
+            threshold_exceeded = diff_ratio >= site.diff_threshold
+            phash_exceeded = visual_distance is not None and visual_distance > 8
+            heuristic_changed = threshold_exceeded or phash_exceeded
             return HeuristicEvaluation(
                 is_baseline_created=False,
-                heuristic_changed=False,
-                diff_ratio=0.0,
+                heuristic_changed=heuristic_changed,
+                diff_ratio=diff_ratio,
                 visual_diff_distance=visual_distance,
                 diff_patch_path=None,
                 diff_patch_text=None,
                 new_external_domains=[],
-                should_invoke_llm=False,
-                llm_trigger_reason=None,
+                should_invoke_llm=heuristic_changed,
+                llm_trigger_reason=(
+                    _format_llm_trigger_reason(
+                        is_random_language=False,
+                        language=artifact.language,
+                        reference_language=reference_language,
+                        diff_ratio=diff_ratio,
+                        diff_threshold=site.diff_threshold,
+                        visual_diff_distance=visual_distance,
+                        new_external_domains=[],
+                    )
+                    if heuristic_changed
+                    else None
+                ),
             )
 
         baseline_lines = baseline_text.splitlines()
@@ -175,16 +218,11 @@ def evaluate_page_against_baseline(
         new_external_domains = sorted(current_domains - baseline_domains)
 
         threshold_exceeded = diff_ratio >= site.diff_threshold
+        phash_exceeded = visual_distance is not None and visual_distance > 8
         has_new_external_domains = len(new_external_domains) > 0
-        heuristic_changed = threshold_exceeded or has_new_external_domains
-
-        reasons: list[str] = []
-        if threshold_exceeded:
-            reasons.append(
-                f"diff_ratio ({diff_ratio:.2f}%) >= threshold ({site.diff_threshold:.2f}%)"
-            )
-        if has_new_external_domains:
-            reasons.append(f"new_external_domains={new_external_domains}")
+        heuristic_changed = (
+            threshold_exceeded or phash_exceeded or has_new_external_domains
+        )
 
         return HeuristicEvaluation(
             is_baseline_created=False,
@@ -195,7 +233,19 @@ def evaluate_page_against_baseline(
             diff_patch_text=diff_patch_text,
             new_external_domains=new_external_domains,
             should_invoke_llm=heuristic_changed,
-            llm_trigger_reason="; ".join(reasons) if reasons else None,
+            llm_trigger_reason=(
+                _format_llm_trigger_reason(
+                    is_random_language=False,
+                    language=artifact.language,
+                    reference_language=reference_language,
+                    diff_ratio=diff_ratio,
+                    diff_threshold=site.diff_threshold,
+                    visual_diff_distance=visual_distance,
+                    new_external_domains=new_external_domains,
+                )
+                if heuristic_changed
+                else None
+            ),
         )
 
     # Case B: Additional randomly sampled language (NEVER creates a PageBaseline row)
@@ -225,16 +275,33 @@ def evaluate_page_against_baseline(
     )
 
     if current_hash == baseline.content_hash:
+        diff_ratio = 0.0
+        threshold_exceeded = diff_ratio >= site.diff_threshold
+        phash_exceeded = visual_distance is not None and visual_distance > 8
+        heuristic_changed = threshold_exceeded or phash_exceeded
+        should_invoke = heuristic_changed
         return HeuristicEvaluation(
             is_baseline_created=False,
-            heuristic_changed=False,
-            diff_ratio=0.0,
+            heuristic_changed=heuristic_changed,
+            diff_ratio=diff_ratio,
             visual_diff_distance=visual_distance,
             diff_patch_path=None,
             diff_patch_text=None,
             new_external_domains=[],
-            should_invoke_llm=False,
-            llm_trigger_reason=None,
+            should_invoke_llm=should_invoke,
+            llm_trigger_reason=(
+                _format_llm_trigger_reason(
+                    is_random_language=True,
+                    language=artifact.language,
+                    reference_language=reference_language,
+                    diff_ratio=diff_ratio,
+                    diff_threshold=site.diff_threshold,
+                    visual_diff_distance=visual_distance,
+                    new_external_domains=[],
+                )
+                if should_invoke
+                else None
+            ),
         )
 
     baseline_lines = baseline_text.splitlines()
@@ -265,22 +332,15 @@ def evaluate_page_against_baseline(
     new_external_domains = sorted(current_domains - baseline_domains)
 
     threshold_exceeded = diff_ratio >= site.diff_threshold
+    phash_exceeded = visual_distance is not None and visual_distance > 8
     has_new_external_domains = len(new_external_domains) > 0
-    heuristic_changed = threshold_exceeded or has_new_external_domains
+    heuristic_changed = (
+        threshold_exceeded or phash_exceeded or has_new_external_domains
+    )
 
-    should_invoke = bool(heuristic_changed and site.evaluate_random_languages_with_llm)
-    llm_reason: str | None = None
-    if should_invoke:
-        detail_parts: list[str] = [
-            f"random_language ({artifact.language}) vs static_baseline ({reference_language})"
-        ]
-        if threshold_exceeded:
-            detail_parts.append(
-                f"diff_ratio ({diff_ratio:.2f}%) >= threshold ({site.diff_threshold:.2f}%)"
-            )
-        if has_new_external_domains:
-            detail_parts.append(f"new_external_domains={new_external_domains}")
-        llm_reason = "; ".join(detail_parts)
+    should_invoke = threshold_exceeded or phash_exceeded or bool(
+        has_new_external_domains and site.evaluate_random_languages_with_llm
+    )
 
     return HeuristicEvaluation(
         is_baseline_created=False,
@@ -291,5 +351,17 @@ def evaluate_page_against_baseline(
         diff_patch_text=diff_patch_text,
         new_external_domains=new_external_domains,
         should_invoke_llm=should_invoke,
-        llm_trigger_reason=llm_reason,
+        llm_trigger_reason=(
+            _format_llm_trigger_reason(
+                is_random_language=True,
+                language=artifact.language,
+                reference_language=reference_language,
+                diff_ratio=diff_ratio,
+                diff_threshold=site.diff_threshold,
+                visual_diff_distance=visual_distance,
+                new_external_domains=new_external_domains,
+            )
+            if should_invoke
+            else None
+        ),
     )

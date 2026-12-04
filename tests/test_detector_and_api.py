@@ -109,6 +109,34 @@ def _make_artifact(
     )
 
 
+def _seed_detector_static_baseline(
+    db_session: Session,
+    tmp_path: Path,
+    *,
+    name: str,
+    root_url: str,
+    evaluate_random_languages_with_llm: bool = True,
+    diff_threshold: float = 2.0,
+    baseline_html: str = "<html><body><h1>OGS Portal</h1><p>Stable content.</p></body></html>",
+) -> tuple[MonitoredSite, str]:
+    site = MonitoredSite(
+        name=name,
+        root_url=root_url,
+        static_language="en-US",
+        evaluate_random_languages_with_llm=evaluate_random_languages_with_llm,
+        diff_threshold=diff_threshold,
+    )
+    db_session.add(site)
+    db_session.commit()
+    db_session.refresh(site)
+    baseline_artifact = _make_artifact(
+        tmp_path, site.id, 1, root_url, "en-US", baseline_html
+    )
+    evaluation = evaluate_page_against_baseline(db_session, site, baseline_artifact)
+    assert evaluation.is_baseline_created is True
+    return site, baseline_html
+
+
 def test_entra_auth_requires_explicit_valid_application_roles(
     client: TestClient,
     test_settings: Settings,
@@ -784,6 +812,7 @@ def test_detector_static_baseline_and_random_language_no_baseline_creation(
     art_en = _make_artifact(tmp_path, site_llm_on.id, 1, "https://rts.ogs.it", "en-US", static_html)
     eval_en = evaluate_page_against_baseline(db_session, site_llm_on, art_en)
     assert eval_en.is_baseline_created is True
+    assert eval_en.visual_diff_distance is None
     assert eval_en.should_invoke_llm is False
 
     baseline_count = (
@@ -827,8 +856,8 @@ def test_detector_static_baseline_and_random_language_no_baseline_creation(
     )
     assert baseline_count_after_ja == 1
 
-    # 3. When evaluate_random_languages_with_llm=False, random language diff still compares
-    #    against static baseline without creating a baseline and does NOT invoke LLM
+    # 3. With the random-language toggle disabled, comparisons still use the static
+    #    baseline, but an explicit threshold trigger must invoke the LLM regardless.
     art_off_en = _make_artifact(
         tmp_path, site_llm_off.id, 1, "https://nodc.ogs.it", "en-US", static_html
     )
@@ -846,13 +875,314 @@ def test_detector_static_baseline_and_random_language_no_baseline_creation(
     eval_ja_off = evaluate_page_against_baseline(db_session, site_llm_off, art_off_ja)
     assert eval_ja_off.is_baseline_created is False
     assert eval_ja_off.heuristic_changed is True
-    assert eval_ja_off.should_invoke_llm is False
+    assert eval_ja_off.should_invoke_llm is True
+    assert "diff_ratio" in (eval_ja_off.llm_trigger_reason or "")
     assert (
         db_session.execute(
             select(func.count(PageBaseline.id)).where(PageBaseline.site_id == site_llm_off.id)
         ).scalar()
         == 1
     )
+
+
+@pytest.mark.parametrize(
+    ("visual_distance", "expected_llm"), [(9, True), (8, False), (None, False)]
+)
+def test_detector_static_phash_threshold_with_identical_text(
+    db_session: Session,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    visual_distance: int | None,
+    expected_llm: bool,
+) -> None:
+    site, baseline_html = _seed_detector_static_baseline(
+        db_session,
+        tmp_path,
+        name="Static pHash portal",
+        root_url="https://static-phash.ogs.it",
+    )
+    monkeypatch.setattr(
+        "app.services.detector.compute_visual_phash_distance",
+        lambda *_: visual_distance,
+    )
+    artifact = _make_artifact(
+        tmp_path,
+        site.id,
+        2,
+        site.root_url,
+        "en-US",
+        baseline_html,
+        png_color=(210, 30, 30),
+    )
+
+    evaluation = evaluate_page_against_baseline(db_session, site, artifact)
+
+    assert evaluation.diff_ratio == 0.0
+    assert evaluation.visual_diff_distance == visual_distance
+    assert evaluation.heuristic_changed is expected_llm
+    assert evaluation.should_invoke_llm is expected_llm
+    assert evaluation.new_external_domains == []
+    if visual_distance == 9:
+        assert evaluation.llm_trigger_reason is not None
+        assert "visual_diff_distance (9) > 8" in evaluation.llm_trigger_reason
+    else:
+        assert evaluation.llm_trigger_reason is None
+
+
+def test_detector_static_diff_at_threshold_is_inclusive(
+    db_session: Session,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    site, _ = _seed_detector_static_baseline(
+        db_session,
+        tmp_path,
+        name="Static threshold portal",
+        root_url="https://static-threshold.ogs.it",
+        diff_threshold=100.0,
+    )
+    monkeypatch.setattr(
+        "app.services.detector.compute_visual_phash_distance", lambda *_: 0
+    )
+    artifact = _make_artifact(
+        tmp_path,
+        site.id,
+        2,
+        site.root_url,
+        "en-US",
+        "<html><body><h1>OGS Portal</h1><p>Stable content.</p><p>New notice.</p></body></html>",
+    )
+    probe = evaluate_page_against_baseline(db_session, site, artifact)
+    assert probe.diff_ratio > 0.0
+    assert probe.should_invoke_llm is False
+
+    site.diff_threshold = probe.diff_ratio
+    evaluation = evaluate_page_against_baseline(db_session, site, artifact)
+
+    assert evaluation.diff_ratio == site.diff_threshold
+    assert evaluation.heuristic_changed is True
+    assert evaluation.should_invoke_llm is True
+    assert " >= threshold " in (evaluation.llm_trigger_reason or "")
+
+
+@pytest.mark.parametrize("threshold_offset", [0.0, -0.5])
+def test_detector_random_diff_ignores_disabled_llm_toggle_at_threshold(
+    db_session: Session,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    threshold_offset: float,
+) -> None:
+    site, _ = _seed_detector_static_baseline(
+        db_session,
+        tmp_path,
+        name="Random threshold portal",
+        root_url="https://random-threshold.ogs.it",
+        evaluate_random_languages_with_llm=False,
+        diff_threshold=100.0,
+    )
+    monkeypatch.setattr(
+        "app.services.detector.compute_visual_phash_distance", lambda *_: 0
+    )
+    artifact = _make_artifact(
+        tmp_path,
+        site.id,
+        2,
+        site.root_url,
+        "ja-JP",
+        "<html><body><h1>OGS Portal</h1><p>Localized content with a substantial update.</p></body></html>",
+    )
+    probe = evaluate_page_against_baseline(db_session, site, artifact)
+    assert probe.diff_ratio > 0.0
+    assert probe.should_invoke_llm is False
+
+    site.diff_threshold = probe.diff_ratio + threshold_offset
+    evaluation = evaluate_page_against_baseline(db_session, site, artifact)
+
+    assert evaluation.diff_ratio >= site.diff_threshold
+    assert evaluation.heuristic_changed is True
+    assert evaluation.should_invoke_llm is True
+    assert "ja-JP" in (evaluation.llm_trigger_reason or "")
+    assert "en-US" in (evaluation.llm_trigger_reason or "")
+    assert "diff_ratio" in (evaluation.llm_trigger_reason or "")
+
+
+def test_detector_random_phash_ignores_disabled_llm_toggle_for_identical_text(
+    db_session: Session,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    site, baseline_html = _seed_detector_static_baseline(
+        db_session,
+        tmp_path,
+        name="Random pHash portal",
+        root_url="https://random-phash.ogs.it",
+        evaluate_random_languages_with_llm=False,
+    )
+    monkeypatch.setattr(
+        "app.services.detector.compute_visual_phash_distance", lambda *_: 9
+    )
+    artifact = _make_artifact(
+        tmp_path, site.id, 2, site.root_url, "ja-JP", baseline_html
+    )
+
+    evaluation = evaluate_page_against_baseline(db_session, site, artifact)
+
+    assert evaluation.diff_ratio == 0.0
+    assert evaluation.visual_diff_distance == 9
+    assert evaluation.heuristic_changed is True
+    assert evaluation.should_invoke_llm is True
+    assert "visual_diff_distance (9) > 8" in (evaluation.llm_trigger_reason or "")
+    assert "ja-JP" in (evaluation.llm_trigger_reason or "")
+    assert "en-US" in (evaluation.llm_trigger_reason or "")
+    assert (
+        db_session.execute(
+            select(func.count(PageBaseline.id)).where(PageBaseline.site_id == site.id)
+        ).scalar()
+        == 1
+    )
+
+
+@pytest.mark.parametrize(
+    ("language", "random_toggle", "expected_llm"),
+    [("en-US", False, True), ("ja-JP", True, True), ("ja-JP", False, False)],
+)
+def test_detector_new_external_domain_preserves_existing_trigger_rules(
+    db_session: Session,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    language: str,
+    random_toggle: bool,
+    expected_llm: bool,
+) -> None:
+    site, _ = _seed_detector_static_baseline(
+        db_session,
+        tmp_path,
+        name="External domain portal",
+        root_url="https://external-domain.ogs.it",
+        evaluate_random_languages_with_llm=random_toggle,
+        diff_threshold=100.0,
+    )
+    monkeypatch.setattr(
+        "app.services.detector.compute_visual_phash_distance", lambda *_: 0
+    )
+    artifact = _make_artifact(
+        tmp_path,
+        site.id,
+        2,
+        site.root_url,
+        language,
+        "<html><body><h1>OGS Portal</h1><p>Stable content.</p>"
+        "<a href='https://new-partner.example/data'>Partner data</a></body></html>",
+    )
+
+    evaluation = evaluate_page_against_baseline(db_session, site, artifact)
+
+    assert evaluation.diff_ratio < site.diff_threshold
+    assert evaluation.visual_diff_distance == 0
+    assert "new-partner.example" in evaluation.new_external_domains
+    assert evaluation.heuristic_changed is True
+    assert evaluation.should_invoke_llm is expected_llm
+    if expected_llm:
+        assert "new_external_domains" in (evaluation.llm_trigger_reason or "")
+    else:
+        assert evaluation.llm_trigger_reason is None
+
+
+def test_detector_random_without_static_baseline_preserves_initial_analysis(
+    db_session: Session,
+    tmp_path: Path,
+) -> None:
+    site = MonitoredSite(
+        name="Initial random portal",
+        root_url="https://initial-random.ogs.it",
+        static_language="en-US",
+        evaluate_random_languages_with_llm=True,
+    )
+    db_session.add(site)
+    db_session.commit()
+    db_session.refresh(site)
+    artifact = _make_artifact(
+        tmp_path,
+        site.id,
+        1,
+        site.root_url,
+        "ja-JP",
+        "<html><body><h1>Initial random page</h1></body></html>",
+    )
+
+    evaluation = evaluate_page_against_baseline(db_session, site, artifact)
+
+    assert evaluation.is_baseline_created is False
+    assert evaluation.visual_diff_distance is None
+    assert evaluation.heuristic_changed is False
+    assert evaluation.should_invoke_llm is True
+    assert evaluation.llm_trigger_reason == "random_language_without_static_baseline"
+
+
+def test_background_scan_invokes_llm_once_and_persists_visual_distance(
+    db_session: Session,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    site = MonitoredSite(
+        name="Orchestration pHash portal",
+        root_url="https://orchestration-phash.ogs.it",
+        context_description="Official OGS data portal.",
+    )
+    db_session.add(site)
+    db_session.commit()
+    db_session.refresh(site)
+    scan = scanner_service.create_scan_execution(db_session, site)
+    artifact = _make_artifact(
+        tmp_path, site.id, scan.id, site.root_url, "ja-JP", "<html><body>Page</body></html>"
+    )
+    session_factory = sessionmaker(bind=db_session.get_bind())
+    monkeypatch.setattr(scanner_service, "SessionLocal", session_factory)
+    monkeypatch.setattr(
+        scanner_service, "crawl_site", AsyncMock(return_value=[artifact])
+    )
+    diff_patch = "--- baseline (en-US)\\n+++ current (ja-JP)\\n"
+    monkeypatch.setattr(
+        scanner_service,
+        "evaluate_page_against_baseline",
+        lambda **_: HeuristicEvaluation(
+            heuristic_changed=True,
+            diff_ratio=0.0,
+            visual_diff_distance=9,
+            new_external_domains=["new-partner.example"],
+            diff_patch_text=diff_patch,
+            should_invoke_llm=True,
+            llm_trigger_reason="visual_diff_distance (9) > 8",
+        ),
+    )
+    analyze = AsyncMock(
+        return_value=LLMSemanticAnalysis(
+            verdict="SUSPICIOUS", risk_score=40, reasoning="pHash review", anomalies=[]
+        )
+    )
+    monkeypatch.setattr(scanner_service, "analyze_with_qwen", analyze)
+
+    asyncio.run(scanner_service.execute_scan_background(scan.id))
+
+    assert analyze.await_count == 1
+    llm_kwargs = analyze.call_args.kwargs
+    assert llm_kwargs["language"] == "ja-JP"
+    assert llm_kwargs["reference_language"] == "en-US"
+    assert llm_kwargs["normalized_text"] == artifact.normalized_text
+    assert llm_kwargs["diff_ratio"] == 0.0
+    assert llm_kwargs["visual_diff_distance"] == 9
+    assert llm_kwargs["new_external_domains"] == ["new-partner.example"]
+    assert llm_kwargs["diff_patch_text"] == diff_patch
+    assert llm_kwargs["site_context_description"] == "Official OGS data portal."
+    assert llm_kwargs["is_random_language_comparison"] is True
+    db_session.expire_all()
+    results = db_session.execute(
+        select(ScanPageResult).where(ScanPageResult.scan_id == scan.id)
+    ).scalars().all()
+    assert len(results) == 1
+    assert results[0].visual_diff_distance == 9
+    assert results[0].llm_invoked is True
+    assert results[0].llm_verdict == "SUSPICIOUS"
 
 
 def test_qwen_analyzer_passes_random_language_vs_static_baseline_mode(
@@ -1021,10 +1351,10 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
     test_settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Health check includes version 2.8.1
+    # Health check includes version 2.8.2
     health_resp = client.get("/health")
     assert health_resp.status_code == 200
-    assert health_resp.json()["version"] == "2.8.1"
+    assert health_resp.json()["version"] == "2.8.2"
 
     index_resp = client.get("/")
     assert index_resp.status_code == 200
