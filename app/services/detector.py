@@ -83,6 +83,7 @@ def _format_llm_trigger_reason(
     reference_language: str,
     diff_ratio: float,
     diff_threshold: float,
+    phash_threshold: int,
     visual_diff_distance: int | None,
     new_external_domains: list[str],
 ) -> str:
@@ -96,8 +97,8 @@ def _format_llm_trigger_reason(
         detail_parts.append(
             f"diff_ratio ({diff_ratio:.2f}%) >= threshold ({diff_threshold:.2f}%)"
         )
-    if visual_diff_distance is not None and visual_diff_distance > 8:
-        detail_parts.append(f"visual_diff_distance ({visual_diff_distance}) > 8")
+    if visual_diff_distance is not None and visual_diff_distance >= phash_threshold:
+        detail_parts.append(f"visual_diff_distance ({visual_diff_distance}) >= {phash_threshold}")
     if new_external_domains:
         detail_parts.append(f"new_external_domains={new_external_domains}")
     return "; ".join(detail_parts)
@@ -164,7 +165,7 @@ def evaluate_page_against_baseline(
         if current_hash == baseline.content_hash:
             diff_ratio = 0.0
             threshold_exceeded = diff_ratio >= site.diff_threshold
-            phash_exceeded = visual_distance is not None and visual_distance > 8
+            phash_exceeded = visual_distance is not None and visual_distance >= site.phash_threshold
             heuristic_changed = threshold_exceeded or phash_exceeded
             return HeuristicEvaluation(
                 is_baseline_created=False,
@@ -182,6 +183,7 @@ def evaluate_page_against_baseline(
                         reference_language=reference_language,
                         diff_ratio=diff_ratio,
                         diff_threshold=site.diff_threshold,
+                        phash_threshold=site.phash_threshold,
                         visual_diff_distance=visual_distance,
                         new_external_domains=[],
                     )
@@ -218,7 +220,7 @@ def evaluate_page_against_baseline(
         new_external_domains = sorted(current_domains - baseline_domains)
 
         threshold_exceeded = diff_ratio >= site.diff_threshold
-        phash_exceeded = visual_distance is not None and visual_distance > 8
+        phash_exceeded = visual_distance is not None and visual_distance >= site.phash_threshold
         has_new_external_domains = len(new_external_domains) > 0
         heuristic_changed = (
             threshold_exceeded or phash_exceeded or has_new_external_domains
@@ -240,6 +242,7 @@ def evaluate_page_against_baseline(
                     reference_language=reference_language,
                     diff_ratio=diff_ratio,
                     diff_threshold=site.diff_threshold,
+                    phash_threshold=site.phash_threshold,
                     visual_diff_distance=visual_distance,
                     new_external_domains=new_external_domains,
                 )
@@ -277,7 +280,7 @@ def evaluate_page_against_baseline(
     if current_hash == baseline.content_hash:
         diff_ratio = 0.0
         threshold_exceeded = diff_ratio >= site.diff_threshold
-        phash_exceeded = visual_distance is not None and visual_distance > 8
+        phash_exceeded = visual_distance is not None and visual_distance >= site.phash_threshold
         heuristic_changed = threshold_exceeded or phash_exceeded
         should_invoke = heuristic_changed
         return HeuristicEvaluation(
@@ -296,6 +299,7 @@ def evaluate_page_against_baseline(
                     reference_language=reference_language,
                     diff_ratio=diff_ratio,
                     diff_threshold=site.diff_threshold,
+                    phash_threshold=site.phash_threshold,
                     visual_diff_distance=visual_distance,
                     new_external_domains=[],
                 )
@@ -332,7 +336,7 @@ def evaluate_page_against_baseline(
     new_external_domains = sorted(current_domains - baseline_domains)
 
     threshold_exceeded = diff_ratio >= site.diff_threshold
-    phash_exceeded = visual_distance is not None and visual_distance > 8
+    phash_exceeded = visual_distance is not None and visual_distance >= site.phash_threshold
     has_new_external_domains = len(new_external_domains) > 0
     heuristic_changed = (
         threshold_exceeded or phash_exceeded or has_new_external_domains
@@ -350,18 +354,19 @@ def evaluate_page_against_baseline(
         diff_patch_path=diff_patch_posix,
         diff_patch_text=diff_patch_text,
         new_external_domains=new_external_domains,
-        should_invoke_llm=should_invoke,
-        llm_trigger_reason=(
-            _format_llm_trigger_reason(
-                is_random_language=True,
-                language=artifact.language,
-                reference_language=reference_language,
-                diff_ratio=diff_ratio,
-                diff_threshold=site.diff_threshold,
-                visual_diff_distance=visual_distance,
-                new_external_domains=new_external_domains,
+                should_invoke_llm=should_invoke,
+                llm_trigger_reason=(
+                    _format_llm_trigger_reason(
+                        is_random_language=True,
+                        language=artifact.language,
+                        reference_language=reference_language,
+                        diff_ratio=diff_ratio,
+                        diff_threshold=site.diff_threshold,
+                        phash_threshold=site.phash_threshold,
+                        visual_diff_distance=visual_distance,
+                        new_external_domains=new_external_domains,
+                    )
+                    if should_invoke
+                    else None
+                ),
             )
-            if should_invoke
-            else None
-        ),
-    )

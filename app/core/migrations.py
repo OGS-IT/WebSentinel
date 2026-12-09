@@ -17,7 +17,7 @@ from app.models.domain import DistributionList, SchemaVersion, utcnow
 
 logger = logging.getLogger(__name__)
 
-TARGET_SCHEMA_VERSION: int = 9
+TARGET_SCHEMA_VERSION: int = 10
 BASELINE_V1_DESCRIPTION: str = "Baseline v1.0.0 schema"
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -524,6 +524,34 @@ def _downgrade_v9_to_v8(conn: Connection, inspector: Inspector) -> None:
         conn.execute(text("DELETE FROM schema_versions WHERE version = 9"))
 
 
+
+def _upgrade_v9_to_v10(conn: Connection, inspector: Inspector) -> None:
+    """Add phash_threshold column to monitored_sites."""
+    _ = inspector
+    add_column(
+        conn=conn,
+        table_name="monitored_sites",
+        column_name="phash_threshold",
+        mysql_definition="INT NOT NULL DEFAULT 8",
+        sqlite_definition="INTEGER NOT NULL DEFAULT 8",
+    )
+    # Backfill existing rows to ensure data consistency
+    if table_exists(conn, "monitored_sites"):
+        conn.execute(
+            text("UPDATE monitored_sites SET phash_threshold = 8 WHERE phash_threshold IS NULL")
+        )
+
+
+def _downgrade_v10_to_v9(conn: Connection, inspector: Inspector) -> None:
+    """Remove phash_threshold column from monitored_sites."""
+    _ = inspector
+    drop_column(
+        conn=conn,
+        table_name="monitored_sites",
+        column_name="phash_threshold",
+    )
+
+
 MIGRATIONS: list[MigrationRevision] = [
     MigrationRevision(
         version=2,
@@ -573,6 +601,13 @@ MIGRATIONS: list[MigrationRevision] = [
         upgrade=_upgrade_v8_to_v9,
         downgrade=_downgrade_v9_to_v8,
     ),
+    MigrationRevision(
+        version=10,
+        description="Add phash_threshold to monitored_sites",
+        upgrade=_upgrade_v9_to_v10,
+        downgrade=_downgrade_v10_to_v9,
+    ),
+
 ]
 
 

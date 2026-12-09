@@ -254,14 +254,14 @@ def test_locales_catalog_completeness_and_helpers() -> None:
 
 
 def test_schema_migrations_v1_to_v9_and_downgrade(tmp_path: Path) -> None:
-    assert TARGET_SCHEMA_VERSION == 9
+    assert TARGET_SCHEMA_VERSION == 10
 
     # 1. Fresh empty database creates and stamps the latest schema.
     fresh_db_url = f"sqlite:///{(tmp_path / 'fresh.db').as_posix()}"
     fresh_engine = build_engine(fresh_db_url)
     final_ver = run_migrations(fresh_engine)
     assert final_ver == TARGET_SCHEMA_VERSION
-    assert get_current_schema_version(fresh_engine) == 9
+    assert get_current_schema_version(fresh_engine) == 10
     with fresh_engine.connect() as conn:
         cols = {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
         assert "context_description" in cols
@@ -340,9 +340,9 @@ def test_schema_migrations_v1_to_v9_and_downgrade(tmp_path: Path) -> None:
         )
 
     assert run_migrations(v1_engine, target_version=5) == 5
-    assert run_migrations(v1_engine) == 9
-    assert get_current_schema_version(v1_engine) == 9
-    assert run_migrations(v1_engine) == 9
+    assert run_migrations(v1_engine) == 10
+    assert get_current_schema_version(v1_engine) == 10
+    assert run_migrations(v1_engine) == 10
     with v1_engine.begin() as conn:
         _upgrade_v6_to_v7(conn, inspect(conn))
         _upgrade_v7_to_v8(conn, inspect(conn))
@@ -388,7 +388,7 @@ def test_schema_migrations_v1_to_v9_and_downgrade(tmp_path: Path) -> None:
         }
         assert "distribution_lists" in inspect(conn).get_table_names()
         assert conn.execute(text("SELECT status FROM scan_executions WHERE id = 1")).scalar_one() == "COMPLETED"
-    assert run_migrations(v1_engine) == 9
+    assert run_migrations(v1_engine) == 10
 
     # Downgrade v7 -> v6 removes notification configuration without losing site data.
     assert downgrade_migrations(v1_engine, target_version=6) == 6
@@ -397,7 +397,7 @@ def test_schema_migrations_v1_to_v9_and_downgrade(tmp_path: Path) -> None:
         assert "distribution_lists" not in inspect(conn).get_table_names()
         assert "fixed_pages" in {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
         assert conn.execute(text("SELECT seq FROM sqlite_sequence WHERE name = 'monitored_sites'")).scalar_one() == 90
-    assert run_migrations(v1_engine) == 9
+    assert run_migrations(v1_engine) == 10
 
     # Downgrade v7 -> v5 preserves the cancellation flag and site data.
     assert downgrade_migrations(v1_engine, target_version=5) == 5
@@ -409,7 +409,7 @@ def test_schema_migrations_v1_to_v9_and_downgrade(tmp_path: Path) -> None:
             c["name"] for c in inspect(conn).get_columns("scan_executions")
         }
         assert conn.execute(text("SELECT name FROM monitored_sites WHERE id = 1")).scalar_one() == "OGS v1 Portal"
-    assert run_migrations(v1_engine) == 9
+    assert run_migrations(v1_engine) == 10
 
     # Roll back through v4 and then all the way to v1.
     assert downgrade_migrations(v1_engine, target_version=4) == 4
@@ -419,7 +419,7 @@ def test_schema_migrations_v1_to_v9_and_downgrade(tmp_path: Path) -> None:
             c["name"] for c in inspect(conn).get_columns("scan_executions")
         }
 
-    assert run_migrations(v1_engine) == 9
+    assert run_migrations(v1_engine) == 10
     assert downgrade_migrations(v1_engine, target_version=1) == 1
     assert downgrade_migrations(v1_engine, target_version=1) == 1
     assert get_current_schema_version(v1_engine) == 1
@@ -444,7 +444,7 @@ def test_schema_migrations_v1_to_v9_and_downgrade(tmp_path: Path) -> None:
 
 def test_cron_migration_backfill_and_rollback(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     engine = build_engine(f"sqlite:///{(tmp_path / 'cron.db').as_posix()}")
-    assert run_migrations(engine) == 9
+    assert run_migrations(engine) == 10
     with Session(engine) as session:
         for interval in (15, 120, 60, 7, 1440, 0):
             session.add(MonitoredSite(
@@ -458,7 +458,7 @@ def test_cron_migration_backfill_and_rollback(tmp_path: Path, caplog: pytest.Log
     with engine.connect() as conn:
         assert not fields & {column["name"] for column in inspect(conn).get_columns("monitored_sites")}
         assert conn.execute(text("SELECT COUNT(*) FROM monitored_sites")).scalar_one() == 6
-    assert run_migrations(engine) == 9
+    assert run_migrations(engine) == 10
     with engine.begin() as conn:
         rows = conn.execute(text(
             "SELECT scan_interval_minutes, cron_minute, cron_hour, cron_day, cron_month, cron_day_of_week "
@@ -478,7 +478,7 @@ def test_cron_migration_backfill_and_rollback(tmp_path: Path, caplog: pytest.Log
             "SELECT cron_hour FROM monitored_sites WHERE scan_interval_minutes = 120"
         )).scalar_one() == "*"
     assert "non rappresentabile" in caplog.text
-    assert run_migrations(engine) == 9
+    assert run_migrations(engine) == 10
     assert downgrade_migrations(engine, target_version=8) == 8
     with engine.connect() as conn:
         assert conn.execute(text("SELECT COUNT(*) FROM monitored_sites")).scalar_one() == 6
@@ -886,8 +886,8 @@ def test_detector_static_baseline_and_random_language_no_baseline_creation(
 
 
 @pytest.mark.parametrize(
-    ("visual_distance", "expected_llm"), [(9, True), (8, False), (None, False)]
-)
+        ("visual_distance", "expected_llm"), [(9, True), (8, True), (None, False)]
+    )
 def test_detector_static_phash_threshold_with_identical_text(
     db_session: Session,
     tmp_path: Path,
@@ -922,9 +922,9 @@ def test_detector_static_phash_threshold_with_identical_text(
     assert evaluation.heuristic_changed is expected_llm
     assert evaluation.should_invoke_llm is expected_llm
     assert evaluation.new_external_domains == []
-    if visual_distance == 9:
+    if visual_distance in (8, 9):
         assert evaluation.llm_trigger_reason is not None
-        assert "visual_diff_distance (9) > 8" in evaluation.llm_trigger_reason
+        assert f"visual_diff_distance ({visual_distance}) >= 8" in evaluation.llm_trigger_reason
     else:
         assert evaluation.llm_trigger_reason is None
 
@@ -1031,7 +1031,7 @@ def test_detector_random_phash_ignores_disabled_llm_toggle_for_identical_text(
     assert evaluation.visual_diff_distance == 9
     assert evaluation.heuristic_changed is True
     assert evaluation.should_invoke_llm is True
-    assert "visual_diff_distance (9) > 8" in (evaluation.llm_trigger_reason or "")
+    assert "visual_diff_distance (9) >= 8" in (evaluation.llm_trigger_reason or "")
     assert "ja-JP" in (evaluation.llm_trigger_reason or "")
     assert "en-US" in (evaluation.llm_trigger_reason or "")
     assert (
@@ -1358,7 +1358,7 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
 
     index_resp = client.get("/")
     assert index_resp.status_code == 200
-    assert "/static/app.js?v=2.8.1" in index_resp.text
+    assert "/static/app.js?v=2.8.2" in index_resp.text
 
     # GET /api/v1/sites/languages returns full catalog (must not collide with /{site_id})
     langs_resp = client.get("/api/v1/sites/languages")
@@ -1984,8 +1984,9 @@ def test_notification_preview_markup_and_site_field_order(client: TestClient) ->
     assert [field.get("x-model") or field.get("x-model.number") for field in scan_tab.select("input, select")] == [
         "localeSearch", "siteForm.static_language", "siteForm.random_languages_count",
         "siteForm.cron_minute", "siteForm.cron_hour", "siteForm.cron_day",
-        "siteForm.cron_month", "siteForm.cron_day_of_week", "siteForm.diff_threshold", "siteForm.max_pages",
-        "siteForm.crawl_depth", "siteForm.evaluate_random_languages_with_llm", "siteForm.is_active",
+                    "siteForm.cron_month", "siteForm.cron_day_of_week", "siteForm.diff_threshold",
+                    "siteForm.phash_threshold", "siteForm.max_pages", "siteForm.crawl_depth",
+                    "siteForm.evaluate_random_languages_with_llm", "siteForm.is_active",
     ]
     for field_id in ("site_static_language", "site_random_languages_count", "site_eval_random_llm_chk", "site_active_chk"):
         assert scan_tab.select_one(f"#{field_id}") is not None

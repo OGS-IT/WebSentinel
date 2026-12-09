@@ -9,6 +9,22 @@ Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale
 - Tier 1 invoca l'LLM quando `diff_ratio >= diff_threshold` oppure la distanza visiva pHash è `> 8`; il confronto inclusivo della soglia testuale e il trigger pHash si applicano anche alle lingue randomiche, indipendentemente da `evaluate_random_languages_with_llm`.
 - Un pHash oltre soglia attiva la revisione anche con testo normalizzato identico. I nuovi domini esterni continuano a seguire i trigger esistenti; nessuna modifica allo schema DB.
 
+## Novità della Versione 2.8.2 (Schema DB v9)
+
+- Nuovo parametro sito  (default 8): attiva l'analisi LLM quando la distanza visiva pHash raggiunge o supera la soglia configurabile.
+- La soglia diff rimane inclusiva (); la soglia pHash è anch'essa inclusiva (), quindi un valore uguale alla soglia attiva l'analisi.
+- Sia le lingue statiche che quelle randomiche rispettano le due soglie numeriche; il toggle  non neutralizza i trigger espliciti  o .
+- Le lingue randomiche non creano righe ; il confronto avviene sempre rispetto alla baseline statica di riferimento.
+- I nuovi domini esterni continuano a comportarsi secondo il comportamento esistente, attivando la revisione indipendentemente dalle soglie numeriche.
+
+## Novità della Versione 2.8.2 (Schema DB v9)
+
+- Nuovo parametro sito `phash_threshold` (default 8): attiva l'analisi LLM quando la distanza visiva pHash raggiunge o supera la soglia configurabile.
+- La soglia diff rimane inclusiva (`>=`); la soglia pHash è anch'essa inclusiva (`>=`), quindi un valore uguale alla soglia attiva l'analisi.
+- Sia le lingue statiche che quelle randomiche rispettano le due soglie numeriche; il toggle `evaluate_random_languages_with_llm` non neutralizza i trigger espliciti `diff_ratio >= site.diff_threshold` o `visual_diff_distance >= site.phash_threshold`.
+- Le lingue randomiche non creano righe `PageBaseline`; il confronto avviene sempre rispetto alla baseline statica di riferimento.
+- I nuovi domini esterni continuano a comportarsi secondo il comportamento esistente, attivando la revisione indipendentemente dalle soglie numeriche.
+
 ## Novità della Versione 2.8.1 (Schema DB v9)
 
 - Sostituito `datetime.UTC` con `datetime.timezone.utc` per la compatibilità con Python 3.10+; lo schema database rimane invariato alla versione v9.

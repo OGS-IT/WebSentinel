@@ -106,6 +106,8 @@ class MonitoredSite(Base):
     )
     crawl_depth: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
     diff_threshold: Mapped[float] = mapped_column(Float, default=2.0, nullable=False)
+
+    phash_threshold: Mapped[int] = mapped_column(Integer, default=8, nullable=False)
     last_scan_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=utcnow, nullable=False

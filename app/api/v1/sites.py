@@ -70,6 +70,7 @@ def _enrich_site_response(db: Session, site: MonitoredSite) -> SiteResponse:
         notification_list_name=site.notification_list.name if site.notification_list else None,
         crawl_depth=site.crawl_depth,
         diff_threshold=site.diff_threshold,
+        phash_threshold=site.phash_threshold,
         last_scan_at=site.last_scan_at,
         created_at=site.created_at,
         last_scan_id=latest_scan.id if latest_scan else None,
@@ -144,6 +145,7 @@ def create_site(
         notification_list_id=payload.notification_list_id,
         crawl_depth=payload.crawl_depth,
         diff_threshold=payload.diff_threshold,
+        phash_threshold=payload.phash_threshold,
     )
     db.add(site)
     try:
