@@ -1,8 +1,43 @@
-# OGS Web Integrity Sentinel (v2.8.1)
+# OGS Web Integrity Sentinel (v2.8.4)
 
 Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale multi-lingua e verifica semantica contestuale tramite LLM per i portali web e le piattaforme operative dell'**OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)**.
 
 ---
+
+## Novità della Versione 2.8.4 (Schema DB v11)
+
+- Nel dettaglio e nello storico, agent e referer lunghi vanno a capo; la colonna Ispeziona resta accessibile anche con scorrimento orizzontale su schermi ridotti.
+- La form di scansione descrive agent e referer, i valori 0 e 1 e la selezione casuale condivisa tra pagine e lingue.
+- In **Impostazioni generali**, Admin e Operator possono usare **Test invio** per verificare la lista senza modificarla. `POST /api/v1/distribution-lists/{list_id}/test-send` restituisce destinatari, ambiente, messaggio, `success` e `mode`: `disabled` in development (nessun invio o anteprima), `sent` in staging/production. Errori SMTP restituiscono 502; una lista vuota 422 e una lista inesistente 404. Vengono usati gli override SMTP dell'ambiente attivo con fallback ai valori `SMTP_*`.
+- Nessuna modifica allo schema database v11.
+
+## Novità della Versione 2.8.3 (Schema DB v11)
+
+- Ogni sito configura da 0 a 20 agent e referer: all'avvio della scansione sono estratti senza duplicati dai cataloghi in `app/core/agents.py` e `app/core/referers.py`, conservati nello storico e applicati a tutte le combinazioni pagina/lingua. Le acquisizioni possono essere numerose: non è imposto un limite al loro prodotto.
+- Zero agent usa lo User-Agent Sentinel; zero referer, come la navigazione diretta, non invia l'header e viene salvato come stringa vuota. Storico e dettaglio mostrano le varianti; i risultati storici privi di dati mostrano N/D.
+- La baseline statica esistente resta condivisa: la prima variante statica la crea se assente, tutte le altre sono confrontate con essa. Differenze legittime tra agent o referer possono quindi generare segnalazioni.
+- La migrazione `v10 -> v11` aggiunge i conteggi al sito, le selezioni alla scansione e i valori effettivi ai risultati; il rollback elimina questi dati.
+
+## Novità della Versione 2.8.2 (Schema DB v9)
+
+- Tier 1 invoca l'LLM quando `diff_ratio >= diff_threshold` oppure la distanza visiva pHash è `> 8`; il confronto inclusivo della soglia testuale e il trigger pHash si applicano anche alle lingue randomiche, indipendentemente da `evaluate_random_languages_with_llm`.
+- Un pHash oltre soglia attiva la revisione anche con testo normalizzato identico. I nuovi domini esterni continuano a seguire i trigger esistenti; nessuna modifica allo schema DB.
+
+## Novità della Versione 2.8.2 (Schema DB v9)
+
+- Nuovo parametro sito  (default 8): attiva l'analisi LLM quando la distanza visiva pHash raggiunge o supera la soglia configurabile.
+- La soglia diff rimane inclusiva (); la soglia pHash è anch'essa inclusiva (), quindi un valore uguale alla soglia attiva l'analisi.
+- Sia le lingue statiche che quelle randomiche rispettano le due soglie numeriche; il toggle  non neutralizza i trigger espliciti  o .
+- Le lingue randomiche non creano righe ; il confronto avviene sempre rispetto alla baseline statica di riferimento.
+- I nuovi domini esterni continuano a comportarsi secondo il comportamento esistente, attivando la revisione indipendentemente dalle soglie numeriche.
+
+## Novità della Versione 2.8.2 (Schema DB v9)
+
+- Nuovo parametro sito `phash_threshold` (default 8): attiva l'analisi LLM quando la distanza visiva pHash raggiunge o supera la soglia configurabile.
+- La soglia diff rimane inclusiva (`>=`); la soglia pHash è anch'essa inclusiva (`>=`), quindi un valore uguale alla soglia attiva l'analisi.
+- Sia le lingue statiche che quelle randomiche rispettano le due soglie numeriche; il toggle `evaluate_random_languages_with_llm` non neutralizza i trigger espliciti `diff_ratio >= site.diff_threshold` o `visual_diff_distance >= site.phash_threshold`.
+- Le lingue randomiche non creano righe `PageBaseline`; il confronto avviene sempre rispetto alla baseline statica di riferimento.
+- I nuovi domini esterni continuano a comportarsi secondo il comportamento esistente, attivando la revisione indipendentemente dalle soglie numeriche.
 
 ## Novità della Versione 2.8.1 (Schema DB v9)
 

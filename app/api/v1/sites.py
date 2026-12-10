@@ -56,6 +56,8 @@ def _enrich_site_response(db: Session, site: MonitoredSite) -> SiteResponse:
         context_description=str(site.context_description or ""),
         static_language=static_lang,
         random_languages_count=random_count,
+        simulated_agents_count=site.simulated_agents_count,
+        simulated_referers_count=site.simulated_referers_count,
         evaluate_random_languages_with_llm=bool(site.evaluate_random_languages_with_llm),
         is_active=bool(site.is_active),
         scan_interval_minutes=site.scan_interval_minutes,
@@ -70,6 +72,7 @@ def _enrich_site_response(db: Session, site: MonitoredSite) -> SiteResponse:
         notification_list_name=site.notification_list.name if site.notification_list else None,
         crawl_depth=site.crawl_depth,
         diff_threshold=site.diff_threshold,
+        phash_threshold=site.phash_threshold,
         last_scan_at=site.last_scan_at,
         created_at=site.created_at,
         last_scan_id=latest_scan.id if latest_scan else None,
@@ -131,6 +134,8 @@ def create_site(
         context_description=str(payload.context_description or "").strip(),
         static_language=str(payload.static_language or DEFAULT_STATIC_LANGUAGE).strip(),
         random_languages_count=int(payload.random_languages_count),
+        simulated_agents_count=payload.simulated_agents_count,
+        simulated_referers_count=payload.simulated_referers_count,
         evaluate_random_languages_with_llm=bool(payload.evaluate_random_languages_with_llm),
         is_active=bool(payload.is_active),
         scan_interval_minutes=payload.scan_interval_minutes,
@@ -144,6 +149,7 @@ def create_site(
         notification_list_id=payload.notification_list_id,
         crawl_depth=payload.crawl_depth,
         diff_threshold=payload.diff_threshold,
+        phash_threshold=payload.phash_threshold,
     )
     db.add(site)
     try:
@@ -215,7 +221,7 @@ def update_site(
             if value is None:
                 continue
             value = str(value).strip()
-        elif field_name == "random_languages_count":
+        elif field_name in {"random_languages_count", "simulated_agents_count", "simulated_referers_count"}:
             if value is None:
                 continue
             value = int(value)

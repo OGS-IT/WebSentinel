@@ -51,6 +51,8 @@ class SiteBase(BaseModel):
     random_languages_count: int = Field(
         default=DEFAULT_RANDOM_LANGUAGES_COUNT, ge=0, le=50
     )
+    simulated_agents_count: int = Field(default=1, ge=0, le=20)
+    simulated_referers_count: int = Field(default=1, ge=0, le=20)
     evaluate_random_languages_with_llm: bool = Field(default=True)
     is_active: bool = Field(default=True)
     scan_interval_minutes: int = Field(default=60, ge=1, le=10080)
@@ -64,6 +66,7 @@ class SiteBase(BaseModel):
     notification_list_id: int | None = Field(default=None, ge=1)
     crawl_depth: int = Field(default=2, ge=0, le=5)
     diff_threshold: float = Field(default=2.0, ge=0.0, le=100.0)
+    phash_threshold: int = Field(default=8, ge=0, le=64)
 
     @field_validator("cron_minute", "cron_hour", "cron_day", "cron_month", "cron_day_of_week", mode="before")
     @classmethod
@@ -109,6 +112,8 @@ class SiteUpdate(BaseModel):
     context_description: str | None = Field(default=None, max_length=2000)
     static_language: str | None = Field(default=None, min_length=2, max_length=16)
     random_languages_count: int | None = Field(default=None, ge=0, le=50)
+    simulated_agents_count: int | None = Field(default=None, ge=0, le=20)
+    simulated_referers_count: int | None = Field(default=None, ge=0, le=20)
     evaluate_random_languages_with_llm: bool | None = None
     is_active: bool | None = None
     scan_interval_minutes: int | None = Field(default=None, ge=1, le=10080)
@@ -122,6 +127,7 @@ class SiteUpdate(BaseModel):
     notification_list_id: int | None = Field(default=None, ge=1)
     crawl_depth: int | None = Field(default=None, ge=0, le=5)
     diff_threshold: float | None = Field(default=None, ge=0.0, le=100.0)
+    phash_threshold: int | None = None
 
     @field_validator("cron_minute", "cron_hour", "cron_day", "cron_month", "cron_day_of_week", mode="before")
     @classmethod
