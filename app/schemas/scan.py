@@ -14,6 +14,8 @@ class ScanPageResultResponse(BaseModel):
     scan_id: int
     page_url: str
     language: str
+    simulated_agent: str | None = None
+    simulated_referer: str | None = None
     is_static_language: bool = True
     compared_baseline_language: str | None = None
     http_status: int | None = None
@@ -47,6 +49,8 @@ class ScanSummaryResponse(BaseModel):
     status: str
     overall_verdict: str
     languages_used: list[str]
+    simulated_agents: list[dict[str, str]] | None = None
+    simulated_referers: list[dict[str, str]] | None = None
     pages_scanned: int
     started_at: datetime
     finished_at: datetime | None = None

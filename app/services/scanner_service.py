@@ -6,9 +6,11 @@ import logging
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.agents import select_agents
 from app.core.database import SessionLocal
 from app.core.config import get_settings
 from app.core.locales import DEFAULT_STATIC_LANGUAGE
+from app.core.referers import select_referers
 from app.models.domain import DistributionList, MonitoredSite, ScanExecution, ScanPageResult, utcnow
 from app.services.crawler import crawl_site, select_scan_languages
 from app.services.detector import evaluate_page_against_baseline
@@ -49,6 +51,8 @@ def create_scan_execution(
         status="RUNNING",
         overall_verdict="CLEAN",
         languages_used=languages,
+        simulated_agents=select_agents(site.simulated_agents_count),
+        simulated_referers=select_referers(site.simulated_referers_count),
         pages_scanned=0,
         started_at=utcnow(),
     )
@@ -189,6 +193,8 @@ async def execute_scan_background(scan_id: int) -> None:
             languages=languages,
             should_stop=lambda: is_scan_cancellation_requested(db, scan.id),
             fixed_pages=list(site.fixed_pages or []),
+            agents=scan.simulated_agents,
+            referers=scan.simulated_referers,
         )
         if cancel_if_requested():
             return
@@ -234,6 +240,8 @@ async def execute_scan_background(scan_id: int) -> None:
                 scan_id=scan.id,
                 page_url=artifact.page_url,
                 language=artifact.language,
+                simulated_agent=artifact.simulated_agent,
+                simulated_referer=artifact.simulated_referer,
                 http_status=artifact.http_status,
                 is_baseline_created=evaluation.is_baseline_created,
                 heuristic_changed=evaluation.heuristic_changed,

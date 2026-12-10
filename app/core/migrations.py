@@ -17,7 +17,7 @@ from app.models.domain import DistributionList, SchemaVersion, utcnow
 
 logger = logging.getLogger(__name__)
 
-TARGET_SCHEMA_VERSION: int = 9
+TARGET_SCHEMA_VERSION: int = 11
 BASELINE_V1_DESCRIPTION: str = "Baseline v1.0.0 schema"
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -524,6 +524,55 @@ def _downgrade_v9_to_v8(conn: Connection, inspector: Inspector) -> None:
         conn.execute(text("DELETE FROM schema_versions WHERE version = 9"))
 
 
+
+def _upgrade_v9_to_v10(conn: Connection, inspector: Inspector) -> None:
+    """Add phash_threshold column to monitored_sites."""
+    _ = inspector
+    add_column(
+        conn=conn,
+        table_name="monitored_sites",
+        column_name="phash_threshold",
+        mysql_definition="INT NOT NULL DEFAULT 8",
+        sqlite_definition="INTEGER NOT NULL DEFAULT 8",
+    )
+    # Backfill existing rows to ensure data consistency
+    if table_exists(conn, "monitored_sites"):
+        conn.execute(
+            text("UPDATE monitored_sites SET phash_threshold = 8 WHERE phash_threshold IS NULL")
+        )
+
+
+def _downgrade_v10_to_v9(conn: Connection, inspector: Inspector) -> None:
+    """Remove phash_threshold column from monitored_sites."""
+    _ = inspector
+    drop_column(
+        conn=conn,
+        table_name="monitored_sites",
+        column_name="phash_threshold",
+    )
+
+
+def _upgrade_v10_to_v11(conn: Connection, inspector: Inspector) -> None:
+    _ = inspector
+    for column in ("simulated_agents_count", "simulated_referers_count"):
+        add_column(conn, "monitored_sites", column, "INT NOT NULL DEFAULT 1", "INTEGER NOT NULL DEFAULT 1")
+    for column in ("simulated_agent", "simulated_referer"):
+        add_column(conn, "scan_page_results", column, "VARCHAR(255) NULL")
+    for column in ("simulated_agents", "simulated_referers"):
+        add_column(conn, "scan_executions", column, "JSON NULL", "TEXT NULL")
+
+
+def _downgrade_v11_to_v10(conn: Connection, inspector: Inspector) -> None:
+    _ = inspector
+    for table, columns in (
+        ("scan_executions", ("simulated_referers", "simulated_agents")),
+        ("scan_page_results", ("simulated_referer", "simulated_agent")),
+        ("monitored_sites", ("simulated_referers_count", "simulated_agents_count")),
+    ):
+        for column in columns:
+            drop_column(conn, table, column)
+
+
 MIGRATIONS: list[MigrationRevision] = [
     MigrationRevision(
         version=2,
@@ -573,6 +622,19 @@ MIGRATIONS: list[MigrationRevision] = [
         upgrade=_upgrade_v8_to_v9,
         downgrade=_downgrade_v9_to_v8,
     ),
+    MigrationRevision(
+        version=10,
+        description="Add phash_threshold to monitored_sites",
+        upgrade=_upgrade_v9_to_v10,
+        downgrade=_downgrade_v10_to_v9,
+    ),
+    MigrationRevision(
+        version=11,
+        description="Add simulated agent and referer settings and scan results",
+        upgrade=_upgrade_v10_to_v11,
+        downgrade=_downgrade_v11_to_v10,
+    ),
+
 ]
 
 

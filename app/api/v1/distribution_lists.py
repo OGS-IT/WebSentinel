@@ -1,17 +1,23 @@
 """Authenticated distribution list management."""
 
+import logging
+import smtplib
+
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.config import Settings, get_settings
 from app.core.security import AuthenticatedUser, get_current_user, require_roles
 from app.models.domain import DistributionList, MonitoredSite
 from app.schemas.distribution_list import (
-    DistributionListCreate, DistributionListResponse, DistributionListUpdate,
+    DistributionListCreate, DistributionListResponse, DistributionListTestSendResponse, DistributionListUpdate,
 )
+from app.services.email_notifier import send_test_email
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/distribution-lists", tags=["Distribution Lists"])
 IN_USE_MESSAGE = (
     "Impossibile eliminare la lista di distribuzione: è attualmente associata "
@@ -82,6 +88,38 @@ def update_distribution_list(
             raise HTTPException(status_code=422, detail=f"{field} non può essere null.")
         setattr(dl, field, value)
     return _commit_list(db, dl)
+
+
+@router.post("/{list_id}/test-send", response_model=DistributionListTestSendResponse)
+async def test_send_distribution_list(
+    list_id: int,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    _: AuthenticatedUser = Depends(require_roles(["Admin", "Operator"])),
+) -> DistributionListTestSendResponse:
+    dl = _get_list(db, list_id)
+    recipients = list(dl.recipients or [])
+    if not recipients:
+        raise HTTPException(status_code=422, detail="La lista non contiene destinatari.")
+    if settings.ENVIRONMENT == "development":
+        return DistributionListTestSendResponse(
+            success=False, message="Invio SMTP disabilitato in development: nessuna email inviata.",
+            recipients=recipients, environment=settings.ENVIRONMENT, mode="disabled",
+        )
+    try:
+        sent = await send_test_email(recipients, settings)
+    except (OSError, smtplib.SMTPException, ValueError) as exc:
+        logger.exception("Invio email di test fallito per la lista %s.", list_id)
+        raise HTTPException(
+            status_code=502, detail="Invio email di test fallito. Verificare configurazione SMTP e log del server.",
+        ) from exc
+    if not sent:
+        logger.error("Invio email di test non completato per la lista %s.", list_id)
+        raise HTTPException(status_code=502, detail="Invio email di test non completato.")
+    return DistributionListTestSendResponse(
+        success=True, message="Email di test inviata.", recipients=recipients,
+        environment=settings.ENVIRONMENT, mode="sent",
+    )
 
 
 @router.delete("/{list_id}", status_code=status.HTTP_204_NO_CONTENT)

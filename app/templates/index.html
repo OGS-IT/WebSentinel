@@ -402,6 +402,12 @@
                             <span class="px-2 py-0.5 rounded text-[11px] font-mono bg-slate-100 text-slate-700 border border-slate-200" x-text="lang"></span>
                           </template>
                         </div>
+                        <div class="text-[11px] text-slate-500 min-w-0 max-w-[260px] break-words">Agent:
+                          <span x-text="item.simulated_agents === null ? 'N/D' : (item.simulated_agents?.map(a => a.device_type + ' / ' + a.browser + ' (' + a.id + ')').join(', ') || 'Sentinel predefinito')"></span>
+                        </div>
+                        <div class="text-[11px] text-slate-500 min-w-0 max-w-[260px] break-words">Referer:
+                          <span x-text="item.simulated_referers === null ? 'N/D' : (item.simulated_referers?.map(r => r.source).join(', ') || 'Diretto')"></span>
+                        </div>
                       </td>
                       <td class="px-6 py-4 whitespace-nowrap text-xs font-semibold text-slate-700" x-text="item.pages_scanned"></td>
                       <td class="px-6 py-4 whitespace-nowrap text-xs text-slate-600" x-text="formatDateTime(item.started_at)"></td>
@@ -471,6 +477,10 @@
                     ></span>
                   </template>
                 </div>
+                <p class="text-xs text-slate-500 mt-1">Agent:
+                  <span x-text="scanDetail?.simulated_agents === null ? 'N/D' : (scanDetail?.simulated_agents?.map(a => a.device_type + ' / ' + a.browser + ' (' + a.id + ')').join(', ') || 'Sentinel predefinito')"></span>
+                  · Referer: <span x-text="scanDetail?.simulated_referers === null ? 'N/D' : (scanDetail?.simulated_referers?.map(r => r.source).join(', ') || 'Diretto')"></span>
+                </p>
               </div>
 
               <div class="flex items-center gap-2">
@@ -519,7 +529,7 @@
                     <th class="px-5 py-3 text-left">Diff % / pHash</th>
                     <th class="px-5 py-3 text-left">Verdetto LLM</th>
                     <th class="px-5 py-3 text-left">Risk Score</th>
-                    <th class="px-5 py-3 text-right">Ispeziona</th>
+                    <th class="px-5 py-3 text-right whitespace-nowrap w-36">Ispeziona</th>
                   </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-200 bg-white">
@@ -538,7 +548,7 @@
                       :class="selectedPageResult?.id === row.id ? 'bg-sky-50/80' : 'hover:bg-slate-50'"
                     >
                       <td class="px-5 py-3.5 font-mono text-xs text-slate-800 max-w-md truncate" :title="row.page_url" x-text="row.page_url"></td>
-                      <td class="px-5 py-3.5 whitespace-nowrap">
+                      <td class="px-5 py-3.5 min-w-0 max-w-[320px]">
                         <div class="flex items-center gap-1.5">
                           <span class="px-2 py-0.5 rounded text-xs font-mono bg-slate-100 text-slate-800 border border-slate-200" x-text="row.language"></span>
                           <template x-if="row.language === scanDetail?.site_static_language">
@@ -548,6 +558,8 @@
                             <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-800 border border-amber-200" x-text="'Random vs ' + (row.compared_baseline_language || scanDetail?.site_static_language)"></span>
                           </template>
                         </div>
+                        <div class="text-[11px] text-slate-500 min-w-0 max-w-[260px] break-words" :title="row.simulated_agent || 'N/D'" x-text="'Agent: ' + (row.simulated_agent || 'N/D')"></div>
+                        <div class="text-[11px] text-slate-500 min-w-0 max-w-[260px] break-words" x-text="'Referer: ' + (row.simulated_referer === '' ? 'Diretto' : (row.simulated_referer || 'N/D'))"></div>
                       </td>
                       <td class="px-5 py-3.5 whitespace-nowrap font-mono text-xs text-slate-600" x-text="row.http_status || '-'"></td>
                       <td class="px-5 py-3.5 whitespace-nowrap text-xs">
@@ -576,7 +588,7 @@
                       <td class="px-5 py-3.5 whitespace-nowrap text-xs font-semibold">
                         <span x-text="row.llm_risk_score !== null ? row.llm_risk_score + ' / 100' : '-'"></span>
                       </td>
-                      <td class="px-5 py-3.5 whitespace-nowrap text-right text-xs">
+                      <td class="px-5 py-3.5 whitespace-nowrap w-36 text-right text-xs">
                         <button class="text-sky-600 font-semibold hover:underline">Apri Pannello</button>
                       </td>
                     </tr>
@@ -820,6 +832,7 @@
                         <div x-show="canManage" class="flex items-center justify-end gap-2">
                           <button type="button" @click="editDistributionList(list)" class="px-4 py-2 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50">Modifica</button>
                           <button type="button" @click="deleteDistributionList(list)" :disabled="list.in_use" :title="list.in_use ? 'Eliminazione disabilitata: lista utilizzata in ' + list.sites_count + ' portali monitorati' : 'Elimina lista di distribuzione'" class="px-4 py-2 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed">Elimina</button>
+                          <button type="button" @click="testDistributionList(list)" :disabled="testingDistributionListId !== null" class="px-4 py-2 rounded-lg border border-sky-200 text-sky-700 hover:bg-sky-50 text-xs font-medium disabled:opacity-40"><span x-text="testingDistributionListId === list.id ? 'Invio...' : 'Test invio'"></span></button>
                         </div>
                       </td>
                     </tr>
@@ -972,6 +985,20 @@
           </div>
         </div>
 
+        <div class="grid grid-cols-2 gap-4">
+          <div>
+            <label for="site_simulated_agents_count" class="block text-xs font-semibold text-slate-700 mb-1">N. Agent da simulare</label>
+            <input id="site_simulated_agents_count" type="number" min="0" max="20" step="1" required x-model.number="siteForm.simulated_agents_count" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none" />
+            <p class="mt-1 text-[11px] text-slate-500">User-Agent e dispositivo simulato (desktop, mobile, tablet, browser). 1 = una variante agente per pagina/lingua; 0 = nessuna simulazione.</p>
+          </div>
+          <div>
+            <label for="site_simulated_referers_count" class="block text-xs font-semibold text-slate-700 mb-1">N. Referer da simulare</label>
+            <input id="site_simulated_referers_count" type="number" min="0" max="20" step="1" required x-model.number="siteForm.simulated_referers_count" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none" />
+            <p class="mt-1 text-[11px] text-slate-500">Pagina/URL di provenienza simulata (diretto, Google, Bing). 1 = una variante referer per pagina/lingua; 0 = navigazione diretta.</p>
+          </div>
+        </div>
+        <p class="text-[11px] text-slate-500">Agent e referer sono selezionati casualmente all'inizio della scansione e usati per tutte le pagine e lingue del sito.</p>
+
         <div>
           <label class="block text-xs font-semibold text-slate-700 mb-1">Pianificazione Scansione (Cron)</label>
           <div class="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
@@ -1010,6 +1037,19 @@
               max="100"
               required
               x-model.number="siteForm.diff_threshold"
+              class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
+            />
+          </div>
+          <div>
+            <label for="site_phash_threshold" class="block text-xs font-semibold text-slate-700 mb-1">Soglia Diff Visuale</label>
+            <input
+              id="site_phash_threshold"
+              type="number"
+              step="1"
+              min="0"
+              max="64"
+              required
+              x-model.number="siteForm.phash_threshold"
               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
             />
           </div>
@@ -1124,6 +1164,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=2.8.1"></script>
+  <script src="/static/app.js?v=2.8.4"></script>
 </body>
 </html>

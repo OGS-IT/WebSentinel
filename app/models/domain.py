@@ -86,6 +86,8 @@ class MonitoredSite(Base):
     random_languages_count: Mapped[int] = mapped_column(
         Integer, nullable=False, default=2
     )
+    simulated_agents_count: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    simulated_referers_count: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     evaluate_random_languages_with_llm: Mapped[bool] = mapped_column(
         Boolean, default=True, nullable=False
     )
@@ -106,6 +108,8 @@ class MonitoredSite(Base):
     )
     crawl_depth: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
     diff_threshold: Mapped[float] = mapped_column(Float, default=2.0, nullable=False)
+
+    phash_threshold: Mapped[int] = mapped_column(Integer, default=8, nullable=False)
     last_scan_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=utcnow, nullable=False
@@ -195,6 +199,8 @@ class ScanExecution(Base):
     languages_used: Mapped[list[str]] = mapped_column(
         JSON, nullable=False, default=list
     )
+    simulated_agents: Mapped[list[dict[str, str]] | None] = mapped_column(JSON, nullable=True)
+    simulated_referers: Mapped[list[dict[str, str]] | None] = mapped_column(JSON, nullable=True)
     pages_scanned: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     started_at: Mapped[datetime] = mapped_column(
         DateTime, default=utcnow, nullable=False
@@ -234,6 +240,8 @@ class ScanPageResult(Base):
     page_url: Mapped[str] = mapped_column(String(768), nullable=False)
     language: Mapped[str] = mapped_column(String(16), nullable=False)
     http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    simulated_agent: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    simulated_referer: Mapped[str | None] = mapped_column(String(255), nullable=True)
     is_baseline_created: Mapped[bool] = mapped_column(
         Boolean, default=False, nullable=False
     )

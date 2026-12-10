@@ -155,6 +155,69 @@ def build_scan_notification_email(
     return subject, text_body, html_body
 
 
+def build_test_email(
+    recipients: list[str], settings: Settings | None = None,
+) -> tuple[str, str, str]:
+    cfg = settings or get_settings()
+    subject = "TEST invio OGS Web Integrity Sentinel - verifica parametri SMTP"
+    fields = [
+        ("Data", _format_utc_timestamp(datetime.now(timezone.utc))),
+        ("Ambiente", cfg.ENVIRONMENT),
+        ("Destinatari", ", ".join(recipients)),
+    ]
+    warning = "Questa è un'email di test; non segnala anomalie."
+    text_body = warning + "\n" + "\n".join(f"{key}: {value}" for key, value in fields)
+    html_body = (
+        '<!DOCTYPE html><html lang="it"><head><meta charset="utf-8"></head>'
+        '<body style="font-family:Arial,sans-serif;color:#1e293b;">'
+        f"<h2>{escape(subject)}</h2><p>{escape(warning)}</p>"
+        + "".join(f"<p><strong>{escape(key)}:</strong> {escape(value)}</p>" for key, value in fields)
+        + "</body></html>"
+    )
+    return subject, text_body, html_body
+
+
+async def _send_smtp_email(
+    recipients: list[str], subject: str, text_body: str, html_body: str, cfg: Settings,
+) -> None:
+    host = (cfg.SMTP_HOST or "").strip()
+    if not host:
+        raise ValueError("SMTP_HOST non configurato.")
+    if cfg.SMTP_USE_SSL and cfg.SMTP_USE_TLS:
+        raise ValueError("SMTP_USE_SSL e SMTP_USE_TLS non possono essere entrambi attivi.")
+    message = EmailMessage()
+    message["Subject"] = subject
+    message["From"] = formataddr((cfg.SMTP_FROM_NAME, cfg.SMTP_FROM_EMAIL))
+    message["To"] = ", ".join(recipients)
+    message.set_content(text_body)
+    message.add_alternative(html_body, subtype="html")
+
+    def send() -> None:
+        smtp_class = smtplib.SMTP_SSL if cfg.SMTP_USE_SSL else smtplib.SMTP
+        with smtp_class(host, cfg.SMTP_PORT, timeout=cfg.SMTP_TIMEOUT_SECONDS) as smtp:
+            if cfg.SMTP_USE_TLS:
+                smtp.starttls()
+            if cfg.SMTP_USERNAME:
+                smtp.login(cfg.SMTP_USERNAME, cfg.SMTP_PASSWORD)
+            refused = smtp.send_message(message)
+            if refused:
+                raise smtplib.SMTPRecipientsRefused(refused)
+
+    await asyncio.to_thread(send)
+
+
+async def send_test_email(recipients: list[str], settings: Settings | None = None) -> bool:
+    cfg = settings or get_settings()
+    if cfg.ENVIRONMENT == "development":
+        logger.info("Invio email di test disabilitato in development.")
+        return False
+    if not recipients:
+        raise ValueError("La lista non contiene destinatari.")
+    subject, text_body, html_body = build_test_email(recipients, cfg)
+    await _send_smtp_email(recipients, subject, text_body, html_body, cfg)
+    return True
+
+
 async def send_scan_alert_email(
     site: MonitoredSite,
     scan: ScanExecution,
@@ -182,27 +245,7 @@ async def send_scan_alert_email(
         if not host:
             logger.warning("SMTP_HOST non configurato: notifica scansione %s non inviata.", scan.id)
             return False
-        if cfg.SMTP_USE_SSL and cfg.SMTP_USE_TLS:
-            raise ValueError("SMTP_USE_SSL e SMTP_USE_TLS non possono essere entrambi attivi.")
-        message = EmailMessage()
-        message["Subject"] = subject
-        message["From"] = formataddr((cfg.SMTP_FROM_NAME, cfg.SMTP_FROM_EMAIL))
-        message["To"] = ", ".join(recipients)
-        message.set_content(text_body)
-        message.add_alternative(html_body, subtype="html")
-
-        def send() -> None:
-            smtp_class = smtplib.SMTP_SSL if cfg.SMTP_USE_SSL else smtplib.SMTP
-            with smtp_class(host, cfg.SMTP_PORT, timeout=cfg.SMTP_TIMEOUT_SECONDS) as smtp:
-                if cfg.SMTP_USE_TLS:
-                    smtp.starttls()
-                if cfg.SMTP_USERNAME:
-                    smtp.login(cfg.SMTP_USERNAME, cfg.SMTP_PASSWORD)
-                refused = smtp.send_message(message)
-                if refused:
-                    raise smtplib.SMTPRecipientsRefused(refused)
-
-        await asyncio.to_thread(send)
+        await _send_smtp_email(recipients, subject, text_body, html_body, cfg)
         return True
     except Exception:
         logger.exception("Invio notifica email fallito per scansione %s.", scan.id)

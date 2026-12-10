@@ -1,5 +1,5 @@
 /**
- * OGS Web Integrity Sentinel (v2.8.1) - Alpine.js SPA Controller
+ * OGS Web Integrity Sentinel (v2.8.4) - Alpine.js SPA Controller
  * Consumes exclusively /api/v1/* endpoints.
  */
 function sentinelApp() {
@@ -13,6 +13,7 @@ function sentinelApp() {
     editingDistributionListId: null,
     distributionListForm: { name: "", description: "", recipients_text: "" },
     savingDistributionList: false,
+    testingDistributionListId: null,
     emailPreviewModalOpen: false,
     emailPreview: null,
     shownPreviewScanIds: [],
@@ -61,6 +62,8 @@ function sentinelApp() {
       context_description: "",
       static_language: "en-US",
       random_languages_count: 2,
+      simulated_agents_count: 1,
+      simulated_referers_count: 1,
       evaluate_random_languages_with_llm: true,
       is_active: true,
       cron_minute: "0",
@@ -73,6 +76,7 @@ function sentinelApp() {
       notification_list_id: "",
       crawl_depth: 2,
       diff_threshold: 2.0,
+      phash_threshold: 8,
     },
 
     toasts: [],
@@ -478,6 +482,20 @@ function sentinelApp() {
       }
     },
 
+    async testDistributionList(list) {
+      if (this.testingDistributionListId !== null) return;
+      if (!confirm(`Inviare un'email di test a "${list.name}"?`)) return;
+      this.testingDistributionListId = list.id;
+      try {
+        const result = await this.apiFetch(`/api/v1/distribution-lists/${list.id}/test-send`, { method: "POST" });
+        this.notify(result.message, result.success ? "success" : (result.mode === "disabled" ? "info" : "error"));
+      } catch (err) {
+        this.notify(err.message, "error");
+      } finally {
+        this.testingDistributionListId = null;
+      }
+    },
+
     async openSiteModal(site) {
       this.siteModalTab = "sito";
       this.localeSearch = "";
@@ -498,6 +516,8 @@ function sentinelApp() {
             site.random_languages_count !== undefined && site.random_languages_count !== null
               ? Number(site.random_languages_count)
               : 2,
+          simulated_agents_count: Number(site.simulated_agents_count ?? 1),
+          simulated_referers_count: Number(site.simulated_referers_count ?? 1),
           evaluate_random_languages_with_llm:
             site.evaluate_random_languages_with_llm !== undefined &&
             site.evaluate_random_languages_with_llm !== null
@@ -517,6 +537,7 @@ function sentinelApp() {
           notification_list_id: site.notification_list_id ? String(site.notification_list_id) : "",
           crawl_depth: Number(site.crawl_depth ?? 2),
           diff_threshold: Number(site.diff_threshold ?? 2.0),
+          phash_threshold: Number(site.phash_threshold ?? 8),
         });
         this.siteModalOpen = true;
         this.loadingSiteForm = true;
@@ -534,6 +555,8 @@ function sentinelApp() {
                 freshSite.random_languages_count !== null
                   ? Number(freshSite.random_languages_count)
                   : 2,
+              simulated_agents_count: Number(freshSite.simulated_agents_count ?? 1),
+              simulated_referers_count: Number(freshSite.simulated_referers_count ?? 1),
               evaluate_random_languages_with_llm: Boolean(
                 freshSite.evaluate_random_languages_with_llm
               ),
@@ -548,6 +571,7 @@ function sentinelApp() {
               notification_list_id: freshSite.notification_list_id ? String(freshSite.notification_list_id) : "",
               crawl_depth: Number(freshSite.crawl_depth ?? 2),
               diff_threshold: Number(freshSite.diff_threshold ?? 2.0),
+              phash_threshold: Number(freshSite.phash_threshold ?? 8),
             });
             const idx = this.sites.findIndex((s) => s.id === targetId);
             if (idx !== -1) {
@@ -568,6 +592,8 @@ function sentinelApp() {
           context_description: "",
           static_language: "en-US",
           random_languages_count: 2,
+          simulated_agents_count: 1,
+          simulated_referers_count: 1,
           evaluate_random_languages_with_llm: true,
           is_active: true,
           cron_minute: "0",
@@ -580,6 +606,7 @@ function sentinelApp() {
           notification_list_id: "",
           crawl_depth: 2,
           diff_threshold: 2.0,
+          phash_threshold: 8,
         });
         this.siteModalOpen = true;
       }
@@ -608,6 +635,8 @@ function sentinelApp() {
         context_description: String(this.siteForm.context_description ?? "").trim(),
         static_language: String(this.siteForm.static_language || "en-US").trim(),
         random_languages_count: Number(this.siteForm.random_languages_count ?? 2),
+        simulated_agents_count: Number(this.siteForm.simulated_agents_count ?? 1),
+        simulated_referers_count: Number(this.siteForm.simulated_referers_count ?? 1),
         evaluate_random_languages_with_llm: Boolean(
           this.siteForm.evaluate_random_languages_with_llm
         ),
@@ -625,6 +654,7 @@ function sentinelApp() {
         notification_list_id: this.siteForm.notification_list_id ? Number(this.siteForm.notification_list_id) : null,
         crawl_depth: Number(this.siteForm.crawl_depth),
         diff_threshold: Number(this.siteForm.diff_threshold),
+        phash_threshold: Number(this.siteForm.phash_threshold ?? 8),
       };
 
       try {
