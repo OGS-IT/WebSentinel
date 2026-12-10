@@ -1,8 +1,22 @@
-# OGS Web Integrity Sentinel (v2.8.2)
+# OGS Web Integrity Sentinel (v2.8.4)
 
 Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale multi-lingua e verifica semantica contestuale tramite LLM per i portali web e le piattaforme operative dell'**OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)**.
 
 ---
+
+## Novità della Versione 2.8.4 (Schema DB v11)
+
+- Nel dettaglio e nello storico, agent e referer lunghi vanno a capo; la colonna Ispeziona resta accessibile anche con scorrimento orizzontale su schermi ridotti.
+- La form di scansione descrive agent e referer, i valori 0 e 1 e la selezione casuale condivisa tra pagine e lingue.
+- In **Impostazioni generali**, Admin e Operator possono usare **Test invio** per verificare la lista senza modificarla. `POST /api/v1/distribution-lists/{list_id}/test-send` restituisce destinatari, ambiente, messaggio, `success` e `mode`: `disabled` in development (nessun invio o anteprima), `sent` in staging/production. Errori SMTP restituiscono 502; una lista vuota 422 e una lista inesistente 404. Vengono usati gli override SMTP dell'ambiente attivo con fallback ai valori `SMTP_*`.
+- Nessuna modifica allo schema database v11.
+
+## Novità della Versione 2.8.3 (Schema DB v11)
+
+- Ogni sito configura da 0 a 20 agent e referer: all'avvio della scansione sono estratti senza duplicati dai cataloghi in `app/core/agents.py` e `app/core/referers.py`, conservati nello storico e applicati a tutte le combinazioni pagina/lingua. Le acquisizioni possono essere numerose: non è imposto un limite al loro prodotto.
+- Zero agent usa lo User-Agent Sentinel; zero referer, come la navigazione diretta, non invia l'header e viene salvato come stringa vuota. Storico e dettaglio mostrano le varianti; i risultati storici privi di dati mostrano N/D.
+- La baseline statica esistente resta condivisa: la prima variante statica la crea se assente, tutte le altre sono confrontate con essa. Differenze legittime tra agent o referer possono quindi generare segnalazioni.
+- La migrazione `v10 -> v11` aggiunge i conteggi al sito, le selezioni alla scansione e i valori effettivi ai risultati; il rollback elimina questi dati.
 
 ## Novità della Versione 2.8.2 (Schema DB v9)
 
