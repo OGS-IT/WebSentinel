@@ -1,7 +1,7 @@
 """Validation and response schemas for email distribution lists."""
 
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
@@ -56,3 +56,11 @@ class DistributionListResponse(BaseModel):
     in_use: bool = False
     created_at: datetime
     updated_at: datetime
+
+
+class DistributionListTestSendResponse(BaseModel):
+    success: bool
+    message: str
+    recipients: list[str]
+    environment: str
+    mode: Literal["sent", "disabled"]

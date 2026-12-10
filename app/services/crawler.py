@@ -26,6 +26,8 @@ from app.core.locales import (
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_USER_AGENT = "Mozilla/5.0 (compatible; OGS-Web-Integrity-Sentinel/2.1; +https://www.ogs.it)"
+
 IGNORED_EXTENSIONS = {
     ".pdf",
     ".zip",
@@ -117,6 +119,8 @@ class CrawledPageArtifact:
     normalized_text: str
     external_links: list[str]
     error: str | None = None
+    simulated_agent: str = DEFAULT_USER_AGENT
+    simulated_referer: str = ""
 
 
 def select_scan_languages(
@@ -423,24 +427,32 @@ async def capture_page_for_language(
     page_url: str,
     language: str,
     artifacts_root: Path | None = None,
+    simulated_agent: str | None = None,
+    simulated_referer: str | None = None,
 ) -> CrawledPageArtifact:
     """Render a single page with explicit locale & Accept-Language and save HTML, text, and PNG."""
     settings = get_settings()
     base_dir = artifacts_root or settings.artifacts_base_path
 
     url_hash = hashlib.sha256(page_url.encode("utf-8")).hexdigest()[:16]
-    artifact_dir = base_dir / f"site_{site_id}" / f"scan_{scan_id}" / f"{url_hash}_{language}"
+    agent = simulated_agent or DEFAULT_USER_AGENT
+    referer = simulated_referer or ""
+    variant_hash = hashlib.sha256(f"{agent}\0{referer}".encode("utf-8")).hexdigest()[:16]
+    artifact_dir = base_dir / f"site_{site_id}" / f"scan_{scan_id}" / f"{url_hash}_{language}_{variant_hash}"
     artifact_dir.mkdir(parents=True, exist_ok=True)
 
     raw_html_file = artifact_dir / "raw.html"
     normalized_text_file = artifact_dir / "normalized.txt"
     screenshot_file = artifact_dir / "screenshot.png"
 
+    extra_headers = {"Accept-Language": f"{language},en;q=0.7"}
+    if referer:
+        extra_headers["Referer"] = referer
     context = await browser.new_context(
         locale=language,
-        extra_http_headers={"Accept-Language": f"{language},en;q=0.7"},
+        extra_http_headers=extra_headers,
         viewport={"width": 1440, "height": 900},
-        user_agent="Mozilla/5.0 (compatible; OGS-Web-Integrity-Sentinel/2.1; +https://www.ogs.it)",
+        user_agent=agent,
     )
     page = await context.new_page()
 
@@ -492,6 +504,8 @@ async def capture_page_for_language(
         normalized_text=normalized_text,
         external_links=external_links,
         error=error_msg,
+        simulated_agent=agent,
+        simulated_referer=referer,
     )
 
 
@@ -504,6 +518,8 @@ async def crawl_site(
     languages: list[str],
     should_stop: Callable[[], bool] | None = None,
     fixed_pages: list[str] | None = None,
+    agents: list[dict[str, str]] | None = None,
+    referers: list[dict[str, str]] | None = None,
 ) -> list[CrawledPageArtifact]:
     """Discover pages using the static reference locale and capture all (page_url, language) pairs."""
     results: list[CrawledPageArtifact] = []
@@ -527,19 +543,27 @@ async def crawl_site(
             if not discovered_pages:
                 discovered_pages = [normalize_url(root_url)]
 
+            agent_values = [item["user_agent"] for item in (agents or [])] or [DEFAULT_USER_AGENT]
+            referer_values = [item["referer"] for item in (referers or [])] or [""]
+            logger.info("Scansione %s: %s combinazioni pagina/lingua/agent/referer.",
+                        scan_id, len(discovered_pages) * len(languages) * len(agent_values) * len(referer_values))
             for page_url in discovered_pages:
                 for lang in languages:
-                    if should_stop is not None and should_stop():
-                        break
-                    artifact = await capture_page_for_language(
-                        browser=browser,
-                        site_id=site_id,
-                        scan_id=scan_id,
-                        page_url=page_url,
-                        language=lang,
-                    )
-                    results.append(artifact)
-                    await asyncio.sleep(0.1)
+                    for agent in agent_values:
+                        for referer in referer_values:
+                            if should_stop is not None and should_stop():
+                                return results
+                            artifact = await capture_page_for_language(
+                                browser=browser,
+                                site_id=site_id,
+                                scan_id=scan_id,
+                                page_url=page_url,
+                                language=lang,
+                                simulated_agent=agent,
+                                simulated_referer=referer,
+                            )
+                            results.append(artifact)
+                            await asyncio.sleep(0.1)
                 if should_stop is not None and should_stop():
                     break
         finally:

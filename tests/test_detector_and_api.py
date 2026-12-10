@@ -5,7 +5,9 @@ import base64
 import json
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+from itertools import product
 from pathlib import Path
+from urllib.parse import urlparse
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -21,6 +23,8 @@ from sqlalchemy.orm import Session, sessionmaker
 from itsdangerous import TimestampSigner
 
 from app.core.config import Settings
+from app.core.agents import DEFAULT_AGENTS, select_agents
+from app.core.referers import REFERERS, select_referers
 from app.core.database import build_engine
 from app.core.locales import (
     DEFAULT_RANDOM_LANGUAGES_COUNT,
@@ -253,15 +257,15 @@ def test_locales_catalog_completeness_and_helpers() -> None:
     assert is_supported_locale("") is False
 
 
-def test_schema_migrations_v1_to_v9_and_downgrade(tmp_path: Path) -> None:
-    assert TARGET_SCHEMA_VERSION == 10
+def test_schema_migrations_v1_to_v11_and_downgrade(tmp_path: Path) -> None:
+    assert TARGET_SCHEMA_VERSION == 11
 
     # 1. Fresh empty database creates and stamps the latest schema.
     fresh_db_url = f"sqlite:///{(tmp_path / 'fresh.db').as_posix()}"
     fresh_engine = build_engine(fresh_db_url)
     final_ver = run_migrations(fresh_engine)
     assert final_ver == TARGET_SCHEMA_VERSION
-    assert get_current_schema_version(fresh_engine) == 10
+    assert get_current_schema_version(fresh_engine) == 11
     with fresh_engine.connect() as conn:
         cols = {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
         assert "context_description" in cols
@@ -340,9 +344,9 @@ def test_schema_migrations_v1_to_v9_and_downgrade(tmp_path: Path) -> None:
         )
 
     assert run_migrations(v1_engine, target_version=5) == 5
-    assert run_migrations(v1_engine) == 10
-    assert get_current_schema_version(v1_engine) == 10
-    assert run_migrations(v1_engine) == 10
+    assert run_migrations(v1_engine) == 11
+    assert get_current_schema_version(v1_engine) == 11
+    assert run_migrations(v1_engine) == 11
     with v1_engine.begin() as conn:
         _upgrade_v6_to_v7(conn, inspect(conn))
         _upgrade_v7_to_v8(conn, inspect(conn))
@@ -388,7 +392,7 @@ def test_schema_migrations_v1_to_v9_and_downgrade(tmp_path: Path) -> None:
         }
         assert "distribution_lists" in inspect(conn).get_table_names()
         assert conn.execute(text("SELECT status FROM scan_executions WHERE id = 1")).scalar_one() == "COMPLETED"
-    assert run_migrations(v1_engine) == 10
+    assert run_migrations(v1_engine) == 11
 
     # Downgrade v7 -> v6 removes notification configuration without losing site data.
     assert downgrade_migrations(v1_engine, target_version=6) == 6
@@ -397,7 +401,7 @@ def test_schema_migrations_v1_to_v9_and_downgrade(tmp_path: Path) -> None:
         assert "distribution_lists" not in inspect(conn).get_table_names()
         assert "fixed_pages" in {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
         assert conn.execute(text("SELECT seq FROM sqlite_sequence WHERE name = 'monitored_sites'")).scalar_one() == 90
-    assert run_migrations(v1_engine) == 10
+    assert run_migrations(v1_engine) == 11
 
     # Downgrade v7 -> v5 preserves the cancellation flag and site data.
     assert downgrade_migrations(v1_engine, target_version=5) == 5
@@ -409,7 +413,7 @@ def test_schema_migrations_v1_to_v9_and_downgrade(tmp_path: Path) -> None:
             c["name"] for c in inspect(conn).get_columns("scan_executions")
         }
         assert conn.execute(text("SELECT name FROM monitored_sites WHERE id = 1")).scalar_one() == "OGS v1 Portal"
-    assert run_migrations(v1_engine) == 10
+    assert run_migrations(v1_engine) == 11
 
     # Roll back through v4 and then all the way to v1.
     assert downgrade_migrations(v1_engine, target_version=4) == 4
@@ -419,7 +423,7 @@ def test_schema_migrations_v1_to_v9_and_downgrade(tmp_path: Path) -> None:
             c["name"] for c in inspect(conn).get_columns("scan_executions")
         }
 
-    assert run_migrations(v1_engine) == 10
+    assert run_migrations(v1_engine) == 11
     assert downgrade_migrations(v1_engine, target_version=1) == 1
     assert downgrade_migrations(v1_engine, target_version=1) == 1
     assert get_current_schema_version(v1_engine) == 1
@@ -444,7 +448,7 @@ def test_schema_migrations_v1_to_v9_and_downgrade(tmp_path: Path) -> None:
 
 def test_cron_migration_backfill_and_rollback(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     engine = build_engine(f"sqlite:///{(tmp_path / 'cron.db').as_posix()}")
-    assert run_migrations(engine) == 10
+    assert run_migrations(engine) == 11
     with Session(engine) as session:
         for interval in (15, 120, 60, 7, 1440, 0):
             session.add(MonitoredSite(
@@ -458,7 +462,7 @@ def test_cron_migration_backfill_and_rollback(tmp_path: Path, caplog: pytest.Log
     with engine.connect() as conn:
         assert not fields & {column["name"] for column in inspect(conn).get_columns("monitored_sites")}
         assert conn.execute(text("SELECT COUNT(*) FROM monitored_sites")).scalar_one() == 6
-    assert run_migrations(engine) == 10
+    assert run_migrations(engine) == 11
     with engine.begin() as conn:
         rows = conn.execute(text(
             "SELECT scan_interval_minutes, cron_minute, cron_hour, cron_day, cron_month, cron_day_of_week "
@@ -478,7 +482,7 @@ def test_cron_migration_backfill_and_rollback(tmp_path: Path, caplog: pytest.Log
             "SELECT cron_hour FROM monitored_sites WHERE scan_interval_minutes = 120"
         )).scalar_one() == "*"
     assert "non rappresentabile" in caplog.text
-    assert run_migrations(engine) == 10
+    assert run_migrations(engine) == 11
     assert downgrade_migrations(engine, target_version=8) == 8
     with engine.connect() as conn:
         assert conn.execute(text("SELECT COUNT(*) FROM monitored_sites")).scalar_one() == 6
@@ -718,6 +722,161 @@ def test_crawl_captures_fixed_pages_for_each_language(monkeypatch: pytest.Monkey
     ]
     assert len(artifacts) == 4
     browser.close.assert_awaited_once()
+
+
+def test_simulation_catalogs_and_sampling() -> None:
+    for catalog, value in ((DEFAULT_AGENTS, "user_agent"), (REFERERS, "referer")):
+        assert len(catalog) >= 20
+        assert len({item["id"] for item in catalog}) == len(catalog)
+        assert len({item[value] for item in catalog}) == len(catalog)
+        assert all(len(item[value]) <= 255 for item in catalog)
+    assert all(item["device_type"] and item["browser"] and item["user_agent"].startswith("Mozilla/") for item in DEFAULT_AGENTS)
+    assert all(not item["referer"] or (urlparse(item["referer"]).scheme == "https" and urlparse(item["referer"]).netloc) for item in REFERERS)
+    for selector in (select_agents, select_referers):
+        assert selector(0) == []
+        assert len({item["id"] for item in selector(20)}) == 20
+
+
+def test_simulation_site_crud_and_scan_snapshot(client: TestClient, db_session: Session) -> None:
+    created = client.post("/api/v1/sites", json={"name": "Simulation", "root_url": "https://simulation.test"})
+    assert created.status_code == 201
+    data = created.json()
+    assert (data["simulated_agents_count"], data["simulated_referers_count"]) == (1, 1)
+    site_id = data["id"]
+    patched = client.patch(f"/api/v1/sites/{site_id}", json={"simulated_agents_count": 2, "simulated_referers_count": 0})
+    assert patched.status_code == 200 and patched.json()["simulated_referers_count"] == 0
+    assert client.patch(f"/api/v1/sites/{site_id}", json={"name": "Renamed"}).json()["simulated_agents_count"] == 2
+    assert client.patch(f"/api/v1/sites/{site_id}", json={"simulated_agents_count": 21}).status_code == 422
+    assert client.patch(f"/api/v1/sites/{site_id}", json={"simulated_referers_count": -1}).status_code == 422
+    assert client.get(f"/api/v1/sites/{site_id}").json()["simulated_referers_count"] == 0
+    site = db_session.get(MonitoredSite, site_id)
+    assert site is not None
+    scan = scanner_service.create_scan_execution(db_session, site)
+    assert len(scan.simulated_agents) == 2 and scan.simulated_referers == []
+    assert client.get(f"/api/v1/sites/{site_id}/scans").json()["items"][0]["simulated_agents"] == scan.simulated_agents
+    assert client.get(f"/api/v1/scans/{scan.id}").json()["simulated_referers"] == []
+
+
+def test_crawl_all_simulation_combinations(monkeypatch: pytest.MonkeyPatch) -> None:
+    browser = MagicMock()
+    browser.close = AsyncMock()
+    playwright = MagicMock()
+    playwright.chromium.launch = AsyncMock(return_value=browser)
+    manager = MagicMock()
+    manager.__aenter__ = AsyncMock(return_value=playwright)
+    manager.__aexit__ = AsyncMock(return_value=False)
+    monkeypatch.setattr(crawler, "async_playwright", lambda: manager)
+    monkeypatch.setattr(crawler.asyncio, "sleep", AsyncMock())
+    calls = []
+
+    async def capture(**kwargs: object) -> CrawledPageArtifact:
+        calls.append((kwargs["page_url"], kwargs["language"], kwargs["simulated_agent"], kwargs["simulated_referer"]))
+        return CrawledPageArtifact(page_url=str(kwargs["page_url"]), language=str(kwargs["language"]),
+            http_status=200, raw_html_path="raw", normalized_text_path="text", screenshot_path="image",
+            normalized_text="", external_links=[])
+
+    monkeypatch.setattr(crawler, "capture_page_for_language", capture)
+    agents = select_agents(2)
+    referers = select_referers(2)
+    pages = ["https://portal.test/one", "https://portal.test/two"]
+    result = asyncio.run(crawler.crawl_site(1, 1, "https://portal.test", 0, 0, ["en-US", "it-IT"],
+        fixed_pages=pages, agents=agents, referers=referers))
+    expected = set(product(pages, ["en-US", "it-IT"], [a["user_agent"] for a in agents], [r["referer"] for r in referers]))
+    assert len(result) == 16 and set(calls) == expected
+    calls.clear()
+    result = asyncio.run(crawler.crawl_site(1, 2, "https://portal.test", 0, 0, ["en-US"],
+        fixed_pages=pages, agents=[], referers=[]))
+    assert len(result) == 2
+    assert set(calls) == {(page, "en-US", crawler.DEFAULT_USER_AGENT, "") for page in pages}
+
+
+def test_capture_uses_agent_referer_and_unique_artifacts(tmp_path: Path) -> None:
+    page = MagicMock()
+    page.goto = AsyncMock(return_value=type("Response", (), {"status": 200})())
+    page.content = AsyncMock(return_value="<html><body>ok</body></html>")
+    page.screenshot = AsyncMock()
+    page.close = AsyncMock()
+    context = MagicMock()
+    context.new_page = AsyncMock(return_value=page)
+    context.close = AsyncMock()
+    browser = MagicMock()
+    browser.new_context = AsyncMock(return_value=context)
+    first = asyncio.run(crawler.capture_page_for_language(browser, 1, 1, "https://portal.test", "en-US",
+        tmp_path, "Agent A", "https://www.google.com/"))
+    second = asyncio.run(crawler.capture_page_for_language(browser, 1, 1, "https://portal.test", "en-US",
+        tmp_path, "Agent A", ""))
+    assert browser.new_context.await_args_list[0].kwargs["user_agent"] == "Agent A"
+    assert browser.new_context.await_args_list[0].kwargs["extra_http_headers"]["Referer"] == "https://www.google.com/"
+    assert "Referer" not in browser.new_context.await_args_list[1].kwargs["extra_http_headers"]
+    assert first.simulated_agent == "Agent A" and second.simulated_referer == ""
+    assert first.raw_html_path != second.raw_html_path
+
+
+def test_simulation_end_to_end_shared_baseline(
+    client: TestClient, db_session: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    site = MonitoredSite(name="Variants", root_url="https://variants.test", static_language="en-US",
+                         random_languages_count=0, simulated_agents_count=2, simulated_referers_count=2)
+    db_session.add(site)
+    db_session.commit()
+    agents = DEFAULT_AGENTS[:2]
+    referers = REFERERS[:2]
+    monkeypatch.setattr(scanner_service, "select_agents", lambda _: agents)
+    monkeypatch.setattr(scanner_service, "select_referers", lambda _: referers)
+    scan = scanner_service.create_scan_execution(db_session, site)
+    scan_id = scan.id
+    browser = MagicMock()
+    browser.close = AsyncMock()
+    playwright = MagicMock()
+    playwright.chromium.launch = AsyncMock(return_value=browser)
+    manager = MagicMock()
+    manager.__aenter__ = AsyncMock(return_value=playwright)
+    manager.__aexit__ = AsyncMock(return_value=False)
+    monkeypatch.setattr(crawler, "async_playwright", lambda: manager)
+    monkeypatch.setattr(crawler, "discover_site_pages", AsyncMock(return_value=["https://variants.test/page"]))
+    monkeypatch.setattr(crawler.asyncio, "sleep", AsyncMock())
+    captures = []
+
+    async def capture(**kwargs: object) -> CrawledPageArtifact:
+        artifact = _make_artifact(tmp_path / str(len(captures)), site.id, scan_id,
+                                  str(kwargs["page_url"]), str(kwargs["language"]), "<p>Example</p>")
+        artifact.simulated_agent = str(kwargs["simulated_agent"])
+        artifact.simulated_referer = str(kwargs["simulated_referer"])
+        captures.append(artifact)
+        return artifact
+
+    monkeypatch.setattr(crawler, "capture_page_for_language", capture)
+    monkeypatch.setattr(scanner_service, "SessionLocal", sessionmaker(bind=db_session.get_bind()))
+    asyncio.run(scanner_service.execute_scan_background(scan_id))
+    db_session.expire_all()
+    response = client.get(f"/api/v1/scans/{scan_id}")
+    assert response.status_code == 200
+    detail = response.json()
+    assert detail["status"] == "COMPLETED" and detail["pages_scanned"] == 4
+    assert sum(row["is_baseline_created"] for row in detail["page_results"]) == 1
+    assert {(row["simulated_agent"], row["simulated_referer"]) for row in detail["page_results"]} == set(
+        product([agent["user_agent"] for agent in agents], [referer["referer"] for referer in referers])
+    )
+    assert db_session.execute(select(func.count(PageBaseline.id)).where(PageBaseline.site_id == site.id)).scalar_one() == 1
+
+
+def test_simulation_migration_upgrade_and_downgrade(tmp_path: Path) -> None:
+    engine = build_engine(f"sqlite:///{(tmp_path / 'simulation.db').as_posix()}")
+    assert run_migrations(engine) == 11
+    with Session(engine) as session:
+        session.add(MonitoredSite(name="Keep", root_url="https://keep.test"))
+        session.commit()
+    assert downgrade_migrations(engine, target_version=10) == 10
+    with engine.connect() as conn:
+        assert "simulated_agents_count" not in {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
+        assert conn.execute(text("SELECT name FROM monitored_sites")).scalar_one() == "Keep"
+    assert run_migrations(engine) == 11
+    assert run_migrations(engine) == 11
+    with engine.connect() as conn:
+        assert tuple(conn.execute(text("SELECT simulated_agents_count, simulated_referers_count FROM monitored_sites")).one()) == (1, 1)
+        assert {"simulated_agents", "simulated_referers"} <= {c["name"] for c in inspect(conn).get_columns("scan_executions")}
+        assert {"simulated_agent", "simulated_referer"} <= {c["name"] for c in inspect(conn).get_columns("scan_page_results")}
+    engine.dispose()
 
 
 def test_select_scan_languages_static_plus_n_random_from_full_catalog() -> None:
@@ -1351,14 +1510,14 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
     test_settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Health check includes version 2.8.2
+    # Health check includes version 2.8.4
     health_resp = client.get("/health")
     assert health_resp.status_code == 200
-    assert health_resp.json()["version"] == "2.8.2"
+    assert health_resp.json()["version"] == "2.8.4"
 
     index_resp = client.get("/")
     assert index_resp.status_code == 200
-    assert "/static/app.js?v=2.8.2" in index_resp.text
+    assert "/static/app.js?v=2.8.4" in index_resp.text
 
     # GET /api/v1/sites/languages returns full catalog (must not collide with /{site_id})
     langs_resp = client.get("/api/v1/sites/languages")
@@ -1782,6 +1941,87 @@ def test_distribution_lists_crud_and_site_integrity(
     assert client.delete(f"{endpoint}/{list_id}").status_code == 404
 
 
+@pytest.mark.parametrize("environment,use_ssl", [("staging", False), ("production", True)])
+def test_distribution_list_test_send_smtp(
+    environment: str, use_ssl: bool, client: TestClient, db_session: Session,
+    test_settings: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.core.config import get_settings
+
+    dl = DistributionList(name="SOC", recipients=["soc@ogs.it", "webmaster@ogs.it"])
+    db_session.add(dl)
+    db_session.commit()
+    cfg = Settings(
+        _env_file=None, ENVIRONMENT=environment, SMTP_HOST="fallback.invalid",
+        MASTER_API_KEY=test_settings.MASTER_API_KEY,
+        **{
+            f"{environment.upper()}_SMTP_HOST": "smtp.local",
+            f"{environment.upper()}_SMTP_PORT": 2525,
+            f"{environment.upper()}_SMTP_USE_SSL": use_ssl,
+            f"{environment.upper()}_SMTP_USE_TLS": not use_ssl,
+            f"{environment.upper()}_SMTP_USERNAME": "test-user",
+            f"{environment.upper()}_SMTP_PASSWORD": "test-password",
+        },
+    )
+    client.app.dependency_overrides[get_settings] = lambda: cfg
+    server = MagicMock()
+    server.send_message.return_value = {}
+    smtp = MagicMock()
+    smtp.return_value.__enter__.return_value = server
+    monkeypatch.setattr(email_notifier.smtplib, "SMTP_SSL" if use_ssl else "SMTP", smtp)
+    endpoint = f"/api/v1/distribution-lists/{dl.id}/test-send"
+    response = client.post(endpoint, headers={"X-API-Key": cfg.MASTER_API_KEY})
+    assert response.status_code == 200
+    assert response.json() == {
+        "success": True, "message": "Email di test inviata.",
+        "recipients": ["soc@ogs.it", "webmaster@ogs.it"], "environment": environment, "mode": "sent",
+    }
+    smtp.assert_called_once_with("smtp.local", 2525, timeout=20.0)
+    assert server.starttls.call_count == (0 if use_ssl else 1)
+    server.login.assert_called_once_with("test-user", "test-password")
+    message = server.send_message.call_args.args[0]
+    assert "TEST" in str(message["Subject"])
+    assert str(message["To"]) == "soc@ogs.it, webmaster@ogs.it"
+    assert "Questa è un'email di test" in message.get_body(preferencelist=("plain",)).get_content()
+    assert environment in message.get_body(preferencelist=("html",)).get_content()
+    server.send_message.side_effect = OSError("SMTP unavailable")
+    assert client.post(endpoint, headers={"X-API-Key": cfg.MASTER_API_KEY}).status_code == 502
+    server.send_message.side_effect = None
+    server.send_message.return_value = {"soc@ogs.it": (550, b"rejected")}
+    assert client.post(endpoint, headers={"X-API-Key": cfg.MASTER_API_KEY}).status_code == 502
+    cfg.SMTP_HOST = ""
+    assert client.post(endpoint, headers={"X-API-Key": cfg.MASTER_API_KEY}).status_code == 502
+    db_session.refresh(dl)
+    assert dl.recipients == ["soc@ogs.it", "webmaster@ogs.it"]
+
+
+def test_distribution_list_test_send_disabled_and_rbac(
+    client: TestClient, db_session: Session, test_settings: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dl = DistributionList(name="SOC", recipients=["soc@ogs.it"])
+    empty = DistributionList(name="Empty", recipients=[])
+    db_session.add_all([dl, empty])
+    db_session.commit()
+    smtp = MagicMock()
+    monkeypatch.setattr(email_notifier.smtplib, "SMTP", smtp)
+    monkeypatch.setattr(email_notifier.smtplib, "SMTP_SSL", smtp)
+    endpoint = f"/api/v1/distribution-lists/{dl.id}/test-send"
+    response = client.post(endpoint)
+    assert response.status_code == 200
+    assert response.json()["mode"] == "disabled"
+    assert response.json()["success"] is False
+    assert response.json()["recipients"] == ["soc@ogs.it"]
+    assert "development" in response.json()["message"]
+    assert client.post(f"/api/v1/distribution-lists/{empty.id}/test-send").status_code == 422
+    assert client.post("/api/v1/distribution-lists/999999/test-send").status_code == 404
+    for role, expected in (("Viewer", 403), ("Operator", 200), ("Admin", 200)):
+        client.cookies.clear()
+        _set_signed_session_cookie(client, {"user": {"email": "person@ogs.it", "roles": [role]}}, test_settings.SECRET_KEY)
+        assert client.post(endpoint).status_code == expected
+    smtp.assert_not_called()
+    assert not asyncio.run(email_notifier.send_test_email(["soc@ogs.it"], test_settings))
+
+
 @pytest.mark.parametrize("verdict", ["WARNING", "ALERT"])
 def test_notification_email_content_and_smtp(
     verdict: str, test_settings: Settings, monkeypatch: pytest.MonkeyPatch,
@@ -1863,7 +2103,7 @@ def test_notification_uses_smtp_ssl(test_settings: Settings, monkeypatch: pytest
 
 @pytest.mark.parametrize("verdict,expected", [("COHERENT", "CLEAN"), ("SUSPICIOUS", "WARNING"), ("DEFACED", "ALERT")])
 def test_background_scan_sends_only_completed_alerts(
-    verdict: str, expected: str, db_session: Session, monkeypatch: pytest.MonkeyPatch,
+    verdict: str, expected: str, db_session: Session, client: TestClient, monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     dl = DistributionList(name="SOC", recipients=["soc@ogs.it"])
@@ -1873,8 +2113,11 @@ def test_background_scan_sends_only_completed_alerts(
     scan = scanner_service.create_scan_execution(db_session, site)
     scan_id = scan.id
     artifact = _make_artifact(tmp_path, site.id, scan_id, "https://scan-email.ogs.it/page", "en-US", "<p>Example</p>")
+    artifact.simulated_agent = "Test Agent"
+    artifact.simulated_referer = "https://www.google.com/"
     monkeypatch.setattr(scanner_service, "SessionLocal", sessionmaker(bind=db_session.get_bind()))
-    monkeypatch.setattr(scanner_service, "crawl_site", AsyncMock(return_value=[artifact]))
+    crawl = AsyncMock(return_value=[artifact])
+    monkeypatch.setattr(scanner_service, "crawl_site", crawl)
     monkeypatch.setattr(scanner_service, "evaluate_page_against_baseline", lambda **_: HeuristicEvaluation(
         heuristic_changed=True, should_invoke_llm=True,
     ))
@@ -1887,6 +2130,12 @@ def test_background_scan_sends_only_completed_alerts(
     db_session.expire_all()
     completed = db_session.get(ScanExecution, scan_id)
     assert completed is not None and completed.status == "COMPLETED" and completed.overall_verdict == expected
+    assert crawl.await_args.kwargs["agents"] == completed.simulated_agents
+    assert crawl.await_args.kwargs["referers"] == completed.simulated_referers
+    result = db_session.execute(select(ScanPageResult).where(ScanPageResult.scan_id == scan_id)).scalar_one()
+    assert (result.simulated_agent, result.simulated_referer) == ("Test Agent", "https://www.google.com/")
+    row = client.get(f"/api/v1/scans/{scan_id}").json()["page_results"][0]
+    assert (row["simulated_agent"], row["simulated_referer"]) == ("Test Agent", "https://www.google.com/")
     if expected == "CLEAN":
         send.assert_not_awaited()
     else:
@@ -1983,6 +2232,7 @@ def test_notification_preview_markup_and_site_field_order(client: TestClient) ->
     ]
     assert [field.get("x-model") or field.get("x-model.number") for field in scan_tab.select("input, select")] == [
         "localeSearch", "siteForm.static_language", "siteForm.random_languages_count",
+        "siteForm.simulated_agents_count", "siteForm.simulated_referers_count",
         "siteForm.cron_minute", "siteForm.cron_hour", "siteForm.cron_day",
                     "siteForm.cron_month", "siteForm.cron_day_of_week", "siteForm.diff_threshold",
                     "siteForm.phash_threshold", "siteForm.max_pages", "siteForm.crawl_depth",
@@ -1990,6 +2240,22 @@ def test_notification_preview_markup_and_site_field_order(client: TestClient) ->
     ]
     for field_id in ("site_static_language", "site_random_languages_count", "site_eval_random_llm_chk", "site_active_chk"):
         assert scan_tab.select_one(f"#{field_id}") is not None
+    for field in ("agents", "referers"):
+        simulation_input = scan_tab.select_one(f"#site_simulated_{field}_count")
+        assert simulation_input is not None
+        assert (simulation_input.get("min"), simulation_input.get("max"), simulation_input.get("step")) == ("0", "20", "1")
+        assert "0 =" in simulation_input.parent.find("p").get_text()
+    assert "selezionati casualmente" in scan_tab.get_text()
+    assert soup.find(attrs={"x-text": "item.simulated_referers === null ? 'N/D' : (item.simulated_referers?.map(r => r.source).join(', ') || 'Diretto')"})
+    agent = soup.find(attrs={"x-text": "'Agent: ' + (row.simulated_agent || 'N/D')"})
+    assert agent is not None and {"break-words", "max-w-[260px]", "min-w-0"} <= set(agent["class"])
+    assert agent.get(":title") == "row.simulated_agent || 'N/D'"
+    assert soup.find(attrs={"x-text": "'Referer: ' + (row.simulated_referer === '' ? 'Diretto' : (row.simulated_referer || 'N/D'))"})
+    test_button = soup.find("button", attrs={"@click": "testDistributionList(list)"})
+    assert test_button is not None and test_button.find_previous_sibling("button").string == "Elimina"
+    assert test_button.parent.get("x-show") == "canManage"
+    assert "testingDistributionListId" in test_button.get(":disabled")
+    assert "async testDistributionList(list)" in (Path(__file__).resolve().parents[1] / "app" / "static" / "app.js").read_text(encoding="utf-8")
     for field in ("minute", "hour", "day", "month", "day_of_week"):
         cron_input = scan_tab.select_one(f"#site_cron_{field}")
         assert cron_input is not None and cron_input.has_attr("required")
