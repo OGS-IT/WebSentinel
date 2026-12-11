@@ -13,7 +13,7 @@ from app.core.locales import DEFAULT_STATIC_LANGUAGE
 from app.core.referers import select_referers
 from app.models.domain import DistributionList, MonitoredSite, ScanExecution, ScanPageResult, utcnow
 from app.services.crawler import crawl_site, select_scan_languages
-from app.services.detector import evaluate_page_against_baseline
+from app.services.detector import evaluate_page_against_baseline, save_static_baseline
 from app.services.email_notifier import send_scan_alert_email
 from app.services.llm_analyzer import analyze_with_qwen
 
@@ -259,6 +259,14 @@ async def execute_scan_background(scan_id: int) -> None:
                 created_at=utcnow(),
             )
             db.add(page_result)
+            if (
+                site.save_coherent_as_baseline
+                and evaluation.should_invoke_llm
+                and llm_verdict == "COHERENT"
+                and not evaluation.is_baseline_created
+            ):
+                save_static_baseline(db, site, page_result, artifact.normalized_text, "auto-coherent")
+                page_result.baseline_promoted = True
             created_results.append(page_result)
 
             scan.pages_scanned = len(created_results)

@@ -51,7 +51,7 @@ from app.models.domain import (
     ScanPageResult,
     utcnow,
 )
-from app.services import crawler, email_notifier, scanner_service
+from app.services import crawler, detector, email_notifier, scanner_service
 from app.services.crawler import (
     CrawledPageArtifact,
     normalize_html_content,
@@ -257,15 +257,15 @@ def test_locales_catalog_completeness_and_helpers() -> None:
     assert is_supported_locale("") is False
 
 
-def test_schema_migrations_v1_to_v11_and_downgrade(tmp_path: Path) -> None:
-    assert TARGET_SCHEMA_VERSION == 11
+def test_schema_migrations_v1_to_v13_and_downgrade(tmp_path: Path) -> None:
+    assert TARGET_SCHEMA_VERSION == 13
 
     # 1. Fresh empty database creates and stamps the latest schema.
     fresh_db_url = f"sqlite:///{(tmp_path / 'fresh.db').as_posix()}"
     fresh_engine = build_engine(fresh_db_url)
     final_ver = run_migrations(fresh_engine)
     assert final_ver == TARGET_SCHEMA_VERSION
-    assert get_current_schema_version(fresh_engine) == 11
+    assert get_current_schema_version(fresh_engine) == 13
     with fresh_engine.connect() as conn:
         cols = {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
         assert "context_description" in cols
@@ -278,6 +278,7 @@ def test_schema_migrations_v1_to_v11_and_downgrade(tmp_path: Path) -> None:
         scan_cols = {c["name"] for c in inspect(conn).get_columns("scan_executions")}
         assert "cancel_requested" in scan_cols
         assert {"notification_preview_subject", "notification_preview_recipients", "notification_preview_html"} <= scan_cols
+        assert "baseline_promoted" in {c["name"] for c in inspect(conn).get_columns("scan_page_results")}
     with Session(fresh_engine) as session:
         dl = DistributionList(name="SOC", recipients=["soc@ogs.it"])
         site = MonitoredSite(name="Fresh portal", root_url="https://fresh.ogs.it", notification_list=dl)
@@ -344,9 +345,9 @@ def test_schema_migrations_v1_to_v11_and_downgrade(tmp_path: Path) -> None:
         )
 
     assert run_migrations(v1_engine, target_version=5) == 5
-    assert run_migrations(v1_engine) == 11
-    assert get_current_schema_version(v1_engine) == 11
-    assert run_migrations(v1_engine) == 11
+    assert run_migrations(v1_engine) == 13
+    assert get_current_schema_version(v1_engine) == 13
+    assert run_migrations(v1_engine) == 13
     with v1_engine.begin() as conn:
         _upgrade_v6_to_v7(conn, inspect(conn))
         _upgrade_v7_to_v8(conn, inspect(conn))
@@ -392,7 +393,7 @@ def test_schema_migrations_v1_to_v11_and_downgrade(tmp_path: Path) -> None:
         }
         assert "distribution_lists" in inspect(conn).get_table_names()
         assert conn.execute(text("SELECT status FROM scan_executions WHERE id = 1")).scalar_one() == "COMPLETED"
-    assert run_migrations(v1_engine) == 11
+    assert run_migrations(v1_engine) == 13
 
     # Downgrade v7 -> v6 removes notification configuration without losing site data.
     assert downgrade_migrations(v1_engine, target_version=6) == 6
@@ -401,7 +402,7 @@ def test_schema_migrations_v1_to_v11_and_downgrade(tmp_path: Path) -> None:
         assert "distribution_lists" not in inspect(conn).get_table_names()
         assert "fixed_pages" in {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
         assert conn.execute(text("SELECT seq FROM sqlite_sequence WHERE name = 'monitored_sites'")).scalar_one() == 90
-    assert run_migrations(v1_engine) == 11
+    assert run_migrations(v1_engine) == 13
 
     # Downgrade v7 -> v5 preserves the cancellation flag and site data.
     assert downgrade_migrations(v1_engine, target_version=5) == 5
@@ -413,7 +414,7 @@ def test_schema_migrations_v1_to_v11_and_downgrade(tmp_path: Path) -> None:
             c["name"] for c in inspect(conn).get_columns("scan_executions")
         }
         assert conn.execute(text("SELECT name FROM monitored_sites WHERE id = 1")).scalar_one() == "OGS v1 Portal"
-    assert run_migrations(v1_engine) == 11
+    assert run_migrations(v1_engine) == 13
 
     # Roll back through v4 and then all the way to v1.
     assert downgrade_migrations(v1_engine, target_version=4) == 4
@@ -423,7 +424,7 @@ def test_schema_migrations_v1_to_v11_and_downgrade(tmp_path: Path) -> None:
             c["name"] for c in inspect(conn).get_columns("scan_executions")
         }
 
-    assert run_migrations(v1_engine) == 11
+    assert run_migrations(v1_engine) == 13
     assert downgrade_migrations(v1_engine, target_version=1) == 1
     assert downgrade_migrations(v1_engine, target_version=1) == 1
     assert get_current_schema_version(v1_engine) == 1
@@ -448,7 +449,7 @@ def test_schema_migrations_v1_to_v11_and_downgrade(tmp_path: Path) -> None:
 
 def test_cron_migration_backfill_and_rollback(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     engine = build_engine(f"sqlite:///{(tmp_path / 'cron.db').as_posix()}")
-    assert run_migrations(engine) == 11
+    assert run_migrations(engine) == 13
     with Session(engine) as session:
         for interval in (15, 120, 60, 7, 1440, 0):
             session.add(MonitoredSite(
@@ -462,7 +463,7 @@ def test_cron_migration_backfill_and_rollback(tmp_path: Path, caplog: pytest.Log
     with engine.connect() as conn:
         assert not fields & {column["name"] for column in inspect(conn).get_columns("monitored_sites")}
         assert conn.execute(text("SELECT COUNT(*) FROM monitored_sites")).scalar_one() == 6
-    assert run_migrations(engine) == 11
+    assert run_migrations(engine) == 13
     with engine.begin() as conn:
         rows = conn.execute(text(
             "SELECT scan_interval_minutes, cron_minute, cron_hour, cron_day, cron_month, cron_day_of_week "
@@ -482,7 +483,7 @@ def test_cron_migration_backfill_and_rollback(tmp_path: Path, caplog: pytest.Log
             "SELECT cron_hour FROM monitored_sites WHERE scan_interval_minutes = 120"
         )).scalar_one() == "*"
     assert "non rappresentabile" in caplog.text
-    assert run_migrations(engine) == 11
+    assert run_migrations(engine) == 13
     assert downgrade_migrations(engine, target_version=8) == 8
     with engine.connect() as conn:
         assert conn.execute(text("SELECT COUNT(*) FROM monitored_sites")).scalar_one() == 6
@@ -862,7 +863,7 @@ def test_simulation_end_to_end_shared_baseline(
 
 def test_simulation_migration_upgrade_and_downgrade(tmp_path: Path) -> None:
     engine = build_engine(f"sqlite:///{(tmp_path / 'simulation.db').as_posix()}")
-    assert run_migrations(engine) == 11
+    assert run_migrations(engine) == 13
     with Session(engine) as session:
         session.add(MonitoredSite(name="Keep", root_url="https://keep.test"))
         session.commit()
@@ -870,13 +871,194 @@ def test_simulation_migration_upgrade_and_downgrade(tmp_path: Path) -> None:
     with engine.connect() as conn:
         assert "simulated_agents_count" not in {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
         assert conn.execute(text("SELECT name FROM monitored_sites")).scalar_one() == "Keep"
-    assert run_migrations(engine) == 11
-    assert run_migrations(engine) == 11
+    assert run_migrations(engine) == 13
+    assert run_migrations(engine) == 13
     with engine.connect() as conn:
         assert tuple(conn.execute(text("SELECT simulated_agents_count, simulated_referers_count FROM monitored_sites")).one()) == (1, 1)
         assert {"simulated_agents", "simulated_referers"} <= {c["name"] for c in inspect(conn).get_columns("scan_executions")}
         assert {"simulated_agent", "simulated_referer"} <= {c["name"] for c in inspect(conn).get_columns("scan_page_results")}
     engine.dispose()
+
+
+def test_baseline_promotion_migration_upgrade_and_downgrade(tmp_path: Path) -> None:
+    engine = build_engine(f"sqlite:///{(tmp_path / 'promotion.db').as_posix()}")
+    assert run_migrations(engine, target_version=12) == 12
+    with Session(engine) as session:
+        site = MonitoredSite(name="Legacy", root_url="https://legacy.test")
+        scan = ScanExecution(site=site, status="COMPLETED")
+        result = ScanPageResult(
+            scan=scan, page_url=site.root_url, language="en-US",
+            raw_html_path="raw.html", normalized_text_path="normalized.txt",
+            screenshot_path="screenshot.png",
+        )
+        session.add(result)
+        session.commit()
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE scan_page_results DROP COLUMN baseline_promoted"))
+    with engine.connect() as conn:
+        assert "baseline_promoted" not in {
+            c["name"] for c in inspect(conn).get_columns("scan_page_results")
+        }
+    assert run_migrations(engine) == 13
+    with engine.connect() as conn:
+        column = next(
+            c for c in inspect(conn).get_columns("scan_page_results")
+            if c["name"] == "baseline_promoted"
+        )
+        assert column["nullable"] is False
+        assert str(column["default"]) == "0"
+        assert conn.execute(text("SELECT baseline_promoted FROM scan_page_results")).scalar_one() == 0
+    assert downgrade_migrations(engine, target_version=12) == 12
+    with engine.connect() as conn:
+        assert "baseline_promoted" not in {
+            c["name"] for c in inspect(conn).get_columns("scan_page_results")
+        }
+    assert run_migrations(engine) == 13
+    engine.dispose()
+
+
+def test_coherent_baseline_migration_upgrade_and_downgrade(tmp_path: Path) -> None:
+    engine = build_engine(f"sqlite:///{(tmp_path / 'coherent.db').as_posix()}")
+    assert run_migrations(engine) == 13
+    with Session(engine) as session:
+        session.add(MonitoredSite(name="Keep", root_url="https://keep.test", save_coherent_as_baseline=True))
+        session.commit()
+    assert downgrade_migrations(engine, target_version=11) == 11
+    with engine.connect() as conn:
+        assert "save_coherent_as_baseline" not in {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
+        assert conn.execute(text("SELECT name FROM monitored_sites")).scalar_one() == "Keep"
+    assert run_migrations(engine) == 13
+    assert run_migrations(engine) == 13
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT save_coherent_as_baseline FROM monitored_sites")).scalar_one() == 0
+    engine.dispose()
+
+
+def test_coherent_baseline_site_settings(client: TestClient) -> None:
+    response = client.post("/api/v1/sites", json={"name": "Baseline", "root_url": "https://baseline.test"})
+    assert response.status_code == 201
+    site = response.json()
+    assert site["save_coherent_as_baseline"] is False
+    path = f"/api/v1/sites/{site['id']}"
+    assert client.patch(path, json={"save_coherent_as_baseline": True}).json()["save_coherent_as_baseline"] is True
+    assert client.patch(path, json={"name": "Updated"}).json()["save_coherent_as_baseline"] is True
+    assert client.get(path).json()["save_coherent_as_baseline"] is True
+    assert client.patch(path, json={"save_coherent_as_baseline": False}).json()["save_coherent_as_baseline"] is False
+
+
+@pytest.mark.parametrize(
+    "enabled,invoked,verdict,initial,language,existing,should_save",
+    [
+        (True, True, "COHERENT", False, "fr-FR", True, True),
+        (True, True, "COHERENT", False, "fr-FR", False, True),
+        (True, True, "COHERENT", False, "en-US", True, True),
+        (False, True, "COHERENT", False, "fr-FR", True, False),
+        (True, False, None, False, "fr-FR", True, False),
+        (True, True, "SUSPICIOUS", False, "fr-FR", True, False),
+        (True, True, "COHERENT", True, "en-US", True, False),
+    ],
+)
+def test_scanner_coherent_baseline_conditions(
+    enabled: bool, invoked: bool, verdict: str | None, initial: bool, language: str,
+    existing: bool, should_save: bool, db_session: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    site = MonitoredSite(name="Coherent", root_url="https://coherent.test", static_language="en-US",
+                         save_coherent_as_baseline=enabled)
+    db_session.add(site)
+    db_session.commit()
+    if existing:
+        old = _make_artifact(tmp_path / "old", site.id, 0, site.root_url, "en-US", "<p>old</p>")
+        db_session.add(PageBaseline(site_id=site.id, page_url=site.root_url, language="en-US",
+                                   content_hash=detector.compute_sha256(old.normalized_text),
+                                   normalized_text_path=old.normalized_text_path, raw_html_path=old.raw_html_path,
+                                   screenshot_path=old.screenshot_path, approved_by="system-auto"))
+        db_session.commit()
+    scan = scanner_service.create_scan_execution(db_session, site)
+    artifact = _make_artifact(tmp_path / "new", site.id, scan.id, site.root_url, language, "<p>new</p>")
+    monkeypatch.setattr(scanner_service, "crawl_site", AsyncMock(return_value=[artifact]))
+    monkeypatch.setattr(scanner_service, "evaluate_page_against_baseline", lambda **_: HeuristicEvaluation(
+        is_baseline_created=initial, heuristic_changed=True, diff_ratio=20.0, should_invoke_llm=invoked,
+    ))
+    llm = AsyncMock(return_value=LLMSemanticAnalysis(verdict=verdict or "SUSPICIOUS", risk_score=0, reasoning="test"))
+    monkeypatch.setattr(scanner_service, "analyze_with_qwen", llm)
+    monkeypatch.setattr(scanner_service, "SessionLocal", sessionmaker(bind=db_session.get_bind()))
+    asyncio.run(scanner_service.execute_scan_background(scan.id))
+    db_session.expire_all()
+    baselines = db_session.scalars(select(PageBaseline).where(PageBaseline.site_id == site.id)).all()
+    assert len(baselines) == int(existing or should_save)
+    if baselines:
+        baseline = baselines[0]
+        assert baseline.language == "en-US"
+        assert baseline.approved_by == ("auto-coherent" if should_save else "system-auto")
+        assert baseline.normalized_text_path == (artifact.normalized_text_path if should_save else old.normalized_text_path)
+        if should_save:
+            assert baseline.content_hash == detector.compute_sha256(artifact.normalized_text)
+            assert baseline.raw_html_path == artifact.raw_html_path
+            assert baseline.screenshot_path == artifact.screenshot_path
+    result = db_session.scalar(select(ScanPageResult).where(ScanPageResult.scan_id == scan.id))
+    assert result is not None and result.heuristic_changed and result.llm_verdict == verdict
+    assert result.baseline_promoted is should_save
+    assert llm.await_count == int(invoked)
+
+
+def test_scanner_coherent_updates_baseline_before_next_page(
+    client: TestClient, db_session: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    site = MonitoredSite(name="Order", root_url="https://order.test", static_language="en-US",
+                         save_coherent_as_baseline=True, phash_threshold=64)
+    db_session.add(site)
+    db_session.commit()
+    old = _make_artifact(tmp_path / "old", site.id, 0, site.root_url, "en-US", "<p>old</p>")
+    detector.evaluate_page_against_baseline(db_session, site, old)
+    scan = scanner_service.create_scan_execution(db_session, site)
+    first = _make_artifact(tmp_path / "first", site.id, scan.id, site.root_url, "fr-FR", "<p>new</p>")
+    second = _make_artifact(tmp_path / "second", site.id, scan.id, site.root_url, "en-US", "<p>new</p>")
+    monkeypatch.setattr(scanner_service, "crawl_site", AsyncMock(return_value=[first, second]))
+    llm = AsyncMock(return_value=LLMSemanticAnalysis(verdict="COHERENT", risk_score=0, reasoning="ok"))
+    monkeypatch.setattr(scanner_service, "analyze_with_qwen", llm)
+    monkeypatch.setattr(scanner_service, "SessionLocal", sessionmaker(bind=db_session.get_bind()))
+    asyncio.run(scanner_service.execute_scan_background(scan.id))
+    db_session.expire_all()
+    rows = db_session.scalars(select(ScanPageResult).where(ScanPageResult.scan_id == scan.id).order_by(ScanPageResult.id)).all()
+    assert len(rows) == 2 and rows[0].llm_verdict == "COHERENT" and rows[0].baseline_promoted
+    assert rows[1].diff_ratio == 0 and not rows[1].baseline_promoted
+    assert llm.await_count == 1
+    detail = client.get(f"/api/v1/scans/{scan.id}").json()
+    assert detail["page_results"][0]["baseline_promoted"] is True
+    assert detail["page_results"][1]["baseline_promoted"] is False
+
+
+def test_scanner_coherent_baseline_and_result_rollback_together(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    site = MonitoredSite(name="Rollback", root_url="https://rollback.test", static_language="en-US",
+                         save_coherent_as_baseline=True)
+    db_session.add(site)
+    db_session.commit()
+    scan = scanner_service.create_scan_execution(db_session, site)
+    artifact = _make_artifact(tmp_path, site.id, scan.id, site.root_url, "fr-FR", "<p>new</p>")
+    monkeypatch.setattr(scanner_service, "crawl_site", AsyncMock(return_value=[artifact]))
+    monkeypatch.setattr(scanner_service, "evaluate_page_against_baseline", lambda **_: HeuristicEvaluation(
+        heuristic_changed=True, should_invoke_llm=True,
+    ))
+    monkeypatch.setattr(scanner_service, "analyze_with_qwen", AsyncMock(
+        return_value=LLMSemanticAnalysis(verdict="COHERENT", risk_score=0, reasoning="ok"),
+    ))
+    save = scanner_service.save_static_baseline
+
+    def fail_after_staging(
+        db: Session, target: MonitoredSite, result: ScanPageResult, normalized: str, approved_by: str,
+    ) -> None:
+        save(db, target, result, normalized, approved_by)
+        raise RuntimeError("baseline save failure")
+
+    monkeypatch.setattr(scanner_service, "save_static_baseline", fail_after_staging)
+    monkeypatch.setattr(scanner_service, "SessionLocal", sessionmaker(bind=db_session.get_bind()))
+    asyncio.run(scanner_service.execute_scan_background(scan.id))
+    db_session.expire_all()
+    assert db_session.get(ScanExecution, scan.id).status == "FAILED"
+    assert db_session.scalar(select(func.count(PageBaseline.id)).where(PageBaseline.site_id == site.id)) == 0
+    assert db_session.scalar(select(func.count(ScanPageResult.id)).where(ScanPageResult.scan_id == scan.id)) == 0
 
 
 def test_select_scan_languages_static_plus_n_random_from_full_catalog() -> None:
@@ -1504,20 +1686,20 @@ def test_qwen_analyzer_returns_manual_review_when_base_url_is_missing(
     assert result.anomalies == ["QWEN_API_BASE_URL non configurata per la verifica semantica automatica"]
 
 
-def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approval_block(
+def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approval(
     client: TestClient,
     db_session: Session,
     test_settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Health check includes version 2.8.4
+    # Health check includes version 2.8.6
     health_resp = client.get("/health")
     assert health_resp.status_code == 200
-    assert health_resp.json()["version"] == "2.8.4"
+    assert health_resp.json()["version"] == "2.8.6"
 
     index_resp = client.get("/")
     assert index_resp.status_code == 200
-    assert "/static/app.js?v=2.8.4" in index_resp.text
+    assert "/static/app.js?v=2.8.6" in index_resp.text
 
     # GET /api/v1/sites/languages returns full catalog (must not collide with /{site_id})
     langs_resp = client.get("/api/v1/sites/languages")
@@ -1715,12 +1897,20 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
     assert base_shot_resp.status_code == 200
     assert base_shot_resp.content == png_it.read_bytes()
 
-    # Approving baseline from random language page result is rejected with 400 Bad Request
+    # A random-language result replaces the static-language baseline.
     approve_random_resp = client.post(
         f"/api/v1/scans/pages/{res_random.id}/approve-baseline"
     )
-    assert approve_random_resp.status_code == 400
-    assert "it-IT" in approve_random_resp.json()["detail"]
+    assert approve_random_resp.status_code == 200
+    assert approve_random_resp.json()["language"] == "it-IT"
+    approved_detail = client.get(f"/api/v1/scans/{scan_id}").json()
+    approved_random = next(r for r in approved_detail["page_results"] if r["id"] == res_random.id)
+    assert approved_random["baseline_promoted"] is True
+    db_session.refresh(baseline_obj)
+    assert baseline_obj.normalized_text_path == norm_ja.as_posix()
+    assert baseline_obj.content_hash == detector.compute_sha256(norm_ja.read_text(encoding="utf-8"))
+    assert db_session.scalar(select(func.count(PageBaseline.id)).where(PageBaseline.site_id == site_id)) == 1
+    assert client.post(f"/api/v1/scans/pages/{res_random.id}/approve-baseline").status_code == 400
 
     initial_approve_resp = client.post(
         f"/api/v1/scans/pages/{res_initial.id}/approve-baseline"
@@ -1732,6 +1922,13 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
     assert unchanged_approve_resp.status_code == 400
 
     # Approving baseline from static reference language succeeds with 200
+    for field in ("raw_html_path", "normalized_text_path", "screenshot_path"):
+        original = getattr(res_static, field)
+        setattr(res_static, field, (artifact_dir / "missing-file").as_posix())
+        db_session.commit()
+        assert client.post(f"/api/v1/scans/pages/{res_static.id}/approve-baseline").status_code == 404
+        setattr(res_static, field, original)
+        db_session.commit()
     approve_static_resp = client.post(
         f"/api/v1/scans/pages/{res_static.id}/approve-baseline"
     )
@@ -2223,6 +2420,24 @@ def test_notification_preview_markup_and_site_field_order(client: TestClient) ->
     scan_tab = form.select_one('div[data-site-tab="scansione"]')
     assert site_tab is not None and site_tab.get("x-show") == "siteModalTab === 'sito'"
     assert scan_tab is not None and scan_tab.get("x-show") == "siteModalTab === 'scansione'"
+    assert "Qwen" not in form.get_text()
+    assert scan_tab.select_one("#site_save_coherent_baseline").get("x-model") == "siteForm.save_coherent_as_baseline"
+    assert "Salva pagine COHERENT come baseline" in scan_tab.get_text()
+    coherent_checkbox = scan_tab.select_one("#site_save_coherent_baseline")
+    assert coherent_checkbox is not None and coherent_checkbox.parent.parent.name == "div"
+    simulation_row = coherent_checkbox.find_parent("div", class_="grid grid-cols-1 sm:grid-cols-3 gap-4")
+    assert simulation_row is not None and simulation_row.select_one("#site_simulated_referers_count") is not None
+    version_badge = soup.find(attrs={"x-text": "'v' + appVersion"})
+    assert version_badge is not None and version_badge.get("x-show") == "view === 'dashboard' && appVersion"
+    assert "Qwen" not in soup.get_text()
+    assert soup.find("select", attrs={"aria-label": "Filtra per stato"}) is not None
+    assert soup.find("input", attrs={"aria-label": "Cerca sito"}) is not None
+    assert soup.find("select", attrs={"aria-label": "Filtra ultima scansione"}) is not None
+    promoted_badge = soup.find("span", string="Nuova baseline")
+    assert promoted_badge is not None and "bg-sky-50" in promoted_badge["class"]
+    assert "baseline_promoted && !row.is_baseline_created" in promoted_badge.find_parent("template").get("x-if")
+    approve_button = soup.find("button", attrs={"@click": "approveBaseline(selectedPageResult)"})
+    assert approve_button is not None and approve_button.get("x-show") == "canManage"
     assert [field.get("x-model") for field in site_tab.select("input, textarea, select")] == [
         "siteForm.name", "siteForm.root_url", "siteForm.fixed_pages_text",
         "siteForm.context_description", "siteForm.notification_list_id",
@@ -2232,7 +2447,7 @@ def test_notification_preview_markup_and_site_field_order(client: TestClient) ->
     ]
     assert [field.get("x-model") or field.get("x-model.number") for field in scan_tab.select("input, select")] == [
         "localeSearch", "siteForm.static_language", "siteForm.random_languages_count",
-        "siteForm.simulated_agents_count", "siteForm.simulated_referers_count",
+        "siteForm.simulated_agents_count", "siteForm.simulated_referers_count", "siteForm.save_coherent_as_baseline",
         "siteForm.cron_minute", "siteForm.cron_hour", "siteForm.cron_day",
                     "siteForm.cron_month", "siteForm.cron_day_of_week", "siteForm.diff_threshold",
                     "siteForm.phash_threshold", "siteForm.max_pages", "siteForm.crawl_depth",
@@ -2310,6 +2525,84 @@ def test_site_form_native_validation_focuses_first_invalid_tab() -> None:
             page.get_by_role("button", name="Salva").click()
             assert page.evaluate("window.app.siteModalTab") == "sito"
             assert page.evaluate("document.activeElement.id") == "name"
+        finally:
+            browser.close()
+
+
+def test_random_language_baseline_approval_ui_conditions() -> None:
+    with sync_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Browser Chromium di Playwright non installato")
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_page()
+            page.add_script_tag(path=str(Path(__file__).resolve().parents[1] / "app" / "static" / "app.js"))
+            checks = page.evaluate("""() => {
+                const app = sentinelApp();
+                const initialDefault = app.siteForm.save_coherent_as_baseline;
+                app.scanDetail = {site_static_language: 'en-US'};
+                app.selectedPageResult = {language: 'fr-FR', is_baseline_created: false,
+                    heuristic_changed: true, diff_ratio: 1, visual_diff_distance: 0};
+                const random = app.canApproveSelectedBaseline;
+                app.selectedPageResult.is_baseline_created = true;
+                const initial = app.canApproveSelectedBaseline;
+                app.selectedPageResult.is_baseline_created = false;
+                app.selectedPageResult.heuristic_changed = false;
+                app.selectedPageResult.diff_ratio = 0;
+                const unchanged = app.canApproveSelectedBaseline;
+                app.selectedPageResult.diff_ratio = 1;
+                app.selectedPageResult.llm_reasoning = 'Contenuto approvato manualmente';
+                return [initialDefault, random, initial, unchanged, app.canApproveSelectedBaseline];
+            }""")
+            assert checks == [False, True, False, False, False]
+        finally:
+            browser.close()
+
+
+def test_dashboard_version_sorting_and_combined_filters() -> None:
+    with sync_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Browser Chromium di Playwright non installato")
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_page()
+            page.add_script_tag(path=str(Path(__file__).resolve().parents[1] / "app" / "static" / "app.js"))
+            result = page.evaluate("""async () => {
+                window.fetch = async () => ({
+                    status: 200, ok: true,
+                    headers: {get: () => 'application/json'},
+                    json: async () => ({version: '2.8.6'})
+                });
+                const app = sentinelApp();
+                await app.loadAppVersion();
+                app.dashboardFilters = {status: '', site: '', lastScan: 'all'};
+                const recent = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+                const old = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString();
+                app.sites = [
+                    {id: 1, name: 'Zulu alert', last_overall_verdict: 'ALERT', is_active: true},
+                    {id: 2, name: 'Beta warning', last_overall_verdict: 'WARNING', is_active: true},
+                    {id: 3, name: 'Alpha running', last_scan_status: 'RUNNING', is_active: true},
+                    {id: 4, name: 'Charlie failed', last_scan_status: 'FAILED', is_active: true},
+                    {id: 5, name: 'Zulu clean', last_overall_verdict: 'CLEAN', is_active: true, root_url: 'https://zulu.test', last_scan_at: recent},
+                    {id: 6, name: 'Alpha clean', last_overall_verdict: 'CLEAN', is_active: true, root_url: 'https://alpha.test', last_scan_at: recent},
+                    {id: 7, name: 'Never scanned', last_overall_verdict: null, is_active: false},
+                    {id: 8, name: 'Old clean', last_overall_verdict: 'CLEAN', is_active: true, root_url: 'https://old.test', last_scan_at: old}
+                ];
+                const sorted = app.filteredSites.map(site => site.id);
+                app.dashboardFilters = {status: 'CLEAN', site: 'ALPHA.TEST', lastScan: '24h'};
+                const filtered = app.filteredSites.map(site => site.id);
+                app.dashboardFilters = {status: 'SOSPESO', site: '', lastScan: 'all'};
+                const suspended = app.filteredSites.map(site => site.id);
+                app.resetDashboardFilters();
+                return {version: app.appVersion, sorted, filtered, suspended, cleared: app.dashboardFilters};
+            }""")
+            assert result == {
+                "version": "2.8.6",
+                "sorted": [1, 2, 3, 4, 6, 8, 5, 7],
+                "filtered": [6],
+                "suspended": [7],
+                "cleared": {"status": "", "site": "", "lastScan": "all"},
+            }
         finally:
             browser.close()
 

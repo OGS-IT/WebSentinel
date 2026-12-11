@@ -88,6 +88,7 @@ class MonitoredSite(Base):
     )
     simulated_agents_count: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     simulated_referers_count: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    save_coherent_as_baseline: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     evaluate_random_languages_with_llm: Mapped[bool] = mapped_column(
         Boolean, default=True, nullable=False
     )
@@ -245,6 +246,7 @@ class ScanPageResult(Base):
     is_baseline_created: Mapped[bool] = mapped_column(
         Boolean, default=False, nullable=False
     )
+    baseline_promoted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     heuristic_changed: Mapped[bool] = mapped_column(
         Boolean, default=False, nullable=False
     )

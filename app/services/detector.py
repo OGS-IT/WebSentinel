@@ -13,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.locales import DEFAULT_STATIC_LANGUAGE
-from app.models.domain import MonitoredSite, PageBaseline, utcnow
+from app.models.domain import MonitoredSite, PageBaseline, ScanPageResult, utcnow
 from app.services.crawler import CrawledPageArtifact
 
 logger = logging.getLogger(__name__)
@@ -37,6 +37,31 @@ class HeuristicEvaluation:
 def compute_sha256(text: str) -> str:
     """Return hex-encoded SHA-256 digest of normalized text."""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def save_static_baseline(
+    db: Session, site: MonitoredSite, result: ScanPageResult, normalized_text: str, approved_by: str,
+) -> PageBaseline:
+    """Stage a static-language baseline; the caller commits it with the page result."""
+    language = (site.static_language or DEFAULT_STATIC_LANGUAGE).strip() or DEFAULT_STATIC_LANGUAGE
+    db.execute(select(MonitoredSite.id).where(MonitoredSite.id == site.id).with_for_update()).scalar_one()
+    baseline = db.execute(
+        select(PageBaseline).where(
+            PageBaseline.site_id == site.id,
+            PageBaseline.page_url == result.page_url,
+            PageBaseline.language == language,
+        ).with_for_update()
+    ).scalar_one_or_none()
+    if baseline is None:
+        baseline = PageBaseline(site_id=site.id, page_url=result.page_url, language=language)
+        db.add(baseline)
+    baseline.content_hash = compute_sha256(normalized_text)
+    baseline.normalized_text_path = result.normalized_text_path
+    baseline.raw_html_path = result.raw_html_path
+    baseline.screenshot_path = result.screenshot_path
+    baseline.approved_by = approved_by
+    baseline.updated_at = utcnow()
+    return baseline
 
 
 def extract_external_domains_from_normalized(normalized_text: str) -> set[str]:
@@ -126,6 +151,15 @@ def evaluate_page_against_baseline(
 
     # Case A: Static reference language
     if is_static_language:
+        if baseline is None:
+            db.execute(select(MonitoredSite.id).where(MonitoredSite.id == site.id).with_for_update()).scalar_one()
+            baseline = db.execute(
+                select(PageBaseline).where(
+                    PageBaseline.site_id == site.id,
+                    PageBaseline.page_url == artifact.page_url,
+                    PageBaseline.language == reference_language,
+                ).with_for_update()
+            ).scalar_one_or_none()
         if baseline is None:
             new_baseline = PageBaseline(
                 site_id=site.id,

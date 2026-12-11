@@ -20,6 +20,7 @@ class ScanPageResultResponse(BaseModel):
     compared_baseline_language: str | None = None
     http_status: int | None = None
     is_baseline_created: bool
+    baseline_promoted: bool = False
     heuristic_changed: bool
     diff_ratio: float
     visual_diff_distance: int | None = None

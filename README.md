@@ -1,8 +1,22 @@
-# OGS Web Integrity Sentinel (v2.8.4)
+# OGS Web Integrity Sentinel (v2.8.6)
 
 Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale multi-lingua e verifica semantica contestuale tramite LLM per i portali web e le piattaforme operative dell'**OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)**.
 
 ---
+
+## Novità della Versione 2.8.6 (Schema DB v13)
+
+- La dashboard mostra la versione applicativa letta da `/health`; i siti sono ordinati per criticità (ALERT, WARNING, RUNNING, FAILED, CANCELLED, CLEAN, N/D), poi per nome e ID.
+- La tabella dashboard filtra client-side per stato, testo del sito (nome, URL o contesto) e data dell'ultima scansione: tutte, 24 ore, 7 giorni, oltre 7 giorni o mai scansionati. I filtri si combinano; **Azzera filtri** ripristina la vista completa.
+- Il checkbox **Salva pagine COHERENT come baseline** è accanto al campo Referer; la tabella dettaglio evidenzia con **Nuova baseline** le righe promosse manualmente o automaticamente, distinguendole dalla baseline iniziale.
+- La migrazione v12 → v13 aggiunge `scan_page_results.baseline_promoted`, un flag persistente per identificare la riga promossa senza interpretare testo libero; default falso e rollback v13 → v12.
+
+## Novità della Versione 2.8.5 (Schema DB v12)
+
+- Il flag sito `save_coherent_as_baseline` è disattivato per default. Se attivo, una pagina già valutata dall'LLM come `COHERENT`, purché non sia la baseline iniziale, aggiorna subito la baseline prima della pagina successiva; il flag non attiva l'LLM.
+- Approvazione manuale e salvataggio automatico sostituiscono sempre il record della lingua statica con gli artefatti della pagina valutata, anche se acquisita in una lingua randomica. L'autore automatico è `auto-coherent`; la baseline iniziale non viene riscritta per la stessa valutazione. Una successiva variante COHERENT può sostituirla. Questa scelta può far variare lingua e contenuti della baseline condivisa.
+- Le soglie diff/pHash continuano ad attivare l'LLM anche quando `evaluate_random_languages_with_llm` è disattivo; il toggle controlla anche l'attivazione per nuovi domini e assenza di baseline statica.
+- La migrazione v11 → v12 aggiunge il flag non nullo con default falso; il rollback lo rimuove.
 
 ## Novità della Versione 2.8.4 (Schema DB v11)
 
@@ -100,22 +114,22 @@ Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale
    - Ogni sito monitorato definisce:
      - **`static_language`** (default `en-US`): unica lingua-stato per cui viene acquisita, mantenuta e approvata la `PageBaseline` di riferimento del portale.
      - **`random_languages_count`** (default `2`, range `0..50`): numero di lingue-stato aggiuntive estratte casualmente a ogni scansione dall'intero catalogo BCP-47 (escludendo la lingua statica).
-   - **Nessuna baseline per le lingue randomiche**: le catture effettuate nelle lingue randomiche non generano mai record nella tabella `page_baselines`, ma vengono confrontate direttamente (diff testuale `SequenceMatcher`, `diff.patch`, nuovi domini esterni e distanza visiva `pHash`) rispetto alla baseline della lingua statica di riferimento.
-   - Quando una lingua randomica presenta variazioni oltre soglia o nuovi domini esterni rispetto alla baseline statica e `evaluate_random_languages_with_llm=True`, **Qwen LLM** analizza il confronto in modalità `RANDOM_LANGUAGE_VS_STATIC_BASELINE` per distinguere traduzioni legittime da *language-based cloaking* o defacement.
+   - Le catture randomiche vengono confrontate con la baseline statica; l'approvazione manuale o il salvataggio automatico COHERENT possono sostituirne il contenuto, senza creare un record per la lingua randomica.
+   - L'**LLM esterno** analizza i confronti in modalità `RANDOM_LANGUAGE_VS_STATIC_BASELINE` secondo le soglie e il flag descritti sopra.
 
 3. **Migrazione Incrementale Database (`v3 -> v4`)**
    - Revisione schema `TARGET_SCHEMA_VERSION = 4` in `app/core/migrations.py` con aggiunta idempotente di `static_language` (`VARCHAR(16) NOT NULL DEFAULT 'en-US'`) e `random_languages_count` (`INT NOT NULL DEFAULT 2`) su `monitored_sites`, backfill difensivo delle righe esistenti e supporto completo al rollback `v4 -> v3`.
 
 4. **Console Web Aggiornata (`v2.1.0`)**
    - Modale sito con filtro rapido e menu a tendina per la **Lingua-Stato Statica di Riferimento** (default `en-US`) e selettore numerico per il **Numero di Lingue Randomiche** (default `2`).
-   - Vista dettaglio scansione con badge distintivi per lingua di riferimento e lingue randomiche, confronto visivo side-by-side rispetto allo screenshot della baseline statica e abilitazione del pulsante **"Approva come Nuova Baseline"** esclusivamente sulla lingua statica del sito.
+   - Vista dettaglio scansione con badge distintivi per lingua di riferimento e lingue randomiche, confronto visivo side-by-side e approvazione delle variazioni sulla baseline statica.
 
 5. **Ruoli Applicativi Microsoft Entra ID Obbligatori**
    - Solo gli account istituzionali con almeno un ruolo applicativo esplicito tra `Admin`, `Operator` e `Viewer` possono accedere alla console e alle API. Ruoli assenti o non validi vengono rifiutati senza assegnazioni automatiche; restano invariati l'accesso `X-API-Key` e il bypass locale di sviluppo.
    - Il callback OIDC reindirizza gli account senza ruolo a `/?auth_error=unauthorized_role` e la console mostra il motivo del rifiuto.
 
 6. **Approvazione Baseline Vincolata alle Variazioni**
-   - La baseline iniziale non può essere riapprovata dalla schermata di dettaglio e l'approvazione è consentita solo per risultati della lingua statica con differenze testuali, euristiche o visive effettive.
+   - La baseline iniziale non può essere riapprovata dalla schermata di dettaglio e l'approvazione è consentita per risultati con differenze testuali, euristiche o visive effettive.
    - La regola è applicata sia nell'interfaccia sia nell'endpoint REST di approvazione.
 
 7. **Interruzione Cooperativa delle Scansioni (`v4 -> v5`)**

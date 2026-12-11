@@ -16,7 +16,6 @@ from app.models.domain import (
     PageBaseline,
     ScanExecution,
     ScanPageResult,
-    utcnow,
 )
 from app.schemas.scan import (
     BaselineApproveResponse,
@@ -27,7 +26,7 @@ from app.schemas.scan import (
     ScanSummaryResponse,
 )
 from app.schemas.site import ScanStopResponse
-from app.services.detector import compute_sha256
+from app.services.detector import save_static_baseline
 from app.services.scanner_service import compute_overall_verdict, request_scan_stop
 
 router = APIRouter(tags=["Scans & Artifacts"])
@@ -152,6 +151,7 @@ def get_scan_detail(
                 compared_baseline_language=compared_lang,
                 http_status=item.http_status,
                 is_baseline_created=item.is_baseline_created,
+                baseline_promoted=item.baseline_promoted,
                 heuristic_changed=item.heuristic_changed,
                 diff_ratio=item.diff_ratio,
                 visual_diff_distance=item.visual_diff_distance,
@@ -251,7 +251,7 @@ def approve_page_as_baseline(
     db: Session = Depends(get_db),
     current_user: AuthenticatedUser = Depends(require_roles(["Admin", "Operator"])),
 ) -> BaselineApproveResponse:
-    """Promote the captured artifacts of a static-language ScanPageResult to the new PageBaseline."""
+    """Promote captured artifacts to the site's static-language baseline."""
     page_result = db.execute(
         select(ScanPageResult).where(ScanPageResult.id == page_result_id)
     ).scalar_one_or_none()
@@ -268,19 +268,6 @@ def approve_page_as_baseline(
     site = db.execute(
         select(MonitoredSite).where(MonitoredSite.id == scan.site_id)
     ).scalar_one()
-    site_static_lang = (
-        str(site.static_language or DEFAULT_STATIC_LANGUAGE).strip() or DEFAULT_STATIC_LANGUAGE
-    )
-
-    if page_result.language != site_static_lang:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"Le lingue randomiche ({page_result.language}) non creano baseline: "
-                f"approva la baseline dalla lingua statica di riferimento ({site_static_lang})."
-            ),
-        )
-
     if (
         page_result.is_baseline_created
         or (page_result.llm_reasoning or "").startswith("Contenuto approvato manualmente")
@@ -302,48 +289,15 @@ def approve_page_as_baseline(
             ),
         )
 
-    norm_path = Path(page_result.normalized_text_path)
-    if not norm_path.exists():
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Normalized text artifact not found on filesystem.",
-        )
-
-    normalized_text = norm_path.read_text(encoding="utf-8")
-    new_hash = compute_sha256(normalized_text)
-    now = utcnow()
-
-    baseline = db.execute(
-        select(PageBaseline).where(
-            PageBaseline.site_id == scan.site_id,
-            PageBaseline.page_url == page_result.page_url,
-            PageBaseline.language == site_static_lang,
-        )
-    ).scalar_one_or_none()
-
-    if baseline is None:
-        baseline = PageBaseline(
-            site_id=scan.site_id,
-            page_url=page_result.page_url,
-            language=site_static_lang,
-            content_hash=new_hash,
-            normalized_text_path=page_result.normalized_text_path,
-            raw_html_path=page_result.raw_html_path,
-            screenshot_path=page_result.screenshot_path,
-            approved_by=current_user.email,
-            updated_at=now,
-        )
-        db.add(baseline)
-    else:
-        baseline.content_hash = new_hash
-        baseline.normalized_text_path = page_result.normalized_text_path
-        baseline.raw_html_path = page_result.raw_html_path
-        baseline.screenshot_path = page_result.screenshot_path
-        baseline.approved_by = current_user.email
-        baseline.updated_at = now
+    for path in (page_result.normalized_text_path, page_result.raw_html_path, page_result.screenshot_path):
+        if not path or not Path(path).is_file():
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact file not found on filesystem.")
+    normalized_text = Path(page_result.normalized_text_path).read_text(encoding="utf-8")
+    baseline = save_static_baseline(db, site, page_result, normalized_text, current_user.email)
 
     # Mark this page result as approved/coherent and recalculate parent scan verdict
     page_result.heuristic_changed = False
+    page_result.baseline_promoted = True
     page_result.llm_verdict = "COHERENT"
     page_result.llm_risk_score = 0
     page_result.llm_reasoning = (

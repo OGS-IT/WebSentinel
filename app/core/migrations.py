@@ -17,7 +17,7 @@ from app.models.domain import DistributionList, SchemaVersion, utcnow
 
 logger = logging.getLogger(__name__)
 
-TARGET_SCHEMA_VERSION: int = 11
+TARGET_SCHEMA_VERSION: int = 13
 BASELINE_V1_DESCRIPTION: str = "Baseline v1.0.0 schema"
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -573,6 +573,28 @@ def _downgrade_v11_to_v10(conn: Connection, inspector: Inspector) -> None:
             drop_column(conn, table, column)
 
 
+def _upgrade_v11_to_v12(conn: Connection, inspector: Inspector) -> None:
+    _ = inspector
+    add_column(conn, "monitored_sites", "save_coherent_as_baseline",
+               "BOOLEAN NOT NULL DEFAULT 0", "BOOLEAN NOT NULL DEFAULT 0")
+
+
+def _downgrade_v12_to_v11(conn: Connection, inspector: Inspector) -> None:
+    _ = inspector
+    drop_column(conn, "monitored_sites", "save_coherent_as_baseline")
+
+
+def _upgrade_v12_to_v13(conn: Connection, inspector: Inspector) -> None:
+    _ = inspector
+    add_column(conn, "scan_page_results", "baseline_promoted",
+               "BOOLEAN NOT NULL DEFAULT 0", "BOOLEAN NOT NULL DEFAULT 0")
+
+
+def _downgrade_v13_to_v12(conn: Connection, inspector: Inspector) -> None:
+    _ = inspector
+    drop_column(conn, "scan_page_results", "baseline_promoted")
+
+
 MIGRATIONS: list[MigrationRevision] = [
     MigrationRevision(
         version=2,
@@ -633,6 +655,18 @@ MIGRATIONS: list[MigrationRevision] = [
         description="Add simulated agent and referer settings and scan results",
         upgrade=_upgrade_v10_to_v11,
         downgrade=_downgrade_v11_to_v10,
+    ),
+    MigrationRevision(
+        version=12,
+        description="Add automatic COHERENT baseline setting to monitored_sites",
+        upgrade=_upgrade_v11_to_v12,
+        downgrade=_downgrade_v12_to_v11,
+    ),
+    MigrationRevision(
+        version=13,
+        description="Track scan results promoted to a new static baseline",
+        upgrade=_upgrade_v12_to_v13,
+        downgrade=_downgrade_v13_to_v12,
     ),
 
 ]

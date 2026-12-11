@@ -58,6 +58,7 @@ def _enrich_site_response(db: Session, site: MonitoredSite) -> SiteResponse:
         random_languages_count=random_count,
         simulated_agents_count=site.simulated_agents_count,
         simulated_referers_count=site.simulated_referers_count,
+        save_coherent_as_baseline=site.save_coherent_as_baseline,
         evaluate_random_languages_with_llm=bool(site.evaluate_random_languages_with_llm),
         is_active=bool(site.is_active),
         scan_interval_minutes=site.scan_interval_minutes,
@@ -136,6 +137,7 @@ def create_site(
         random_languages_count=int(payload.random_languages_count),
         simulated_agents_count=payload.simulated_agents_count,
         simulated_referers_count=payload.simulated_referers_count,
+        save_coherent_as_baseline=payload.save_coherent_as_baseline,
         evaluate_random_languages_with_llm=bool(payload.evaluate_random_languages_with_llm),
         is_active=bool(payload.is_active),
         scan_interval_minutes=payload.scan_interval_minutes,
@@ -225,7 +227,7 @@ def update_site(
             if value is None:
                 continue
             value = int(value)
-        elif field_name == "evaluate_random_languages_with_llm":
+        elif field_name in {"evaluate_random_languages_with_llm", "save_coherent_as_baseline"}:
             if value is None:
                 continue
             value = bool(value)
