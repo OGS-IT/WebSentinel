@@ -9,6 +9,7 @@ from itertools import product
 from pathlib import Path
 from urllib.parse import urlparse
 from unittest.mock import AsyncMock, MagicMock
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -16,13 +17,14 @@ from apscheduler.triggers.cron import CronTrigger
 from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 from PIL import Image
+from pydantic import ValidationError
 from playwright.sync_api import sync_playwright
 from sqlalchemy import func, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 from itsdangerous import TimestampSigner
 
-from app.core.config import Settings
+from app.core.config import Settings, get_scheduler_timezone
 from app.core.agents import DEFAULT_AGENTS, select_agents
 from app.core.referers import REFERERS, select_referers
 from app.core.database import build_engine
@@ -78,6 +80,7 @@ def _set_signed_session_cookie(
     session_data: dict[str, object],
     secret_key: str,
 ) -> None:
+    client.cookies.clear()
     encoded_session = base64.b64encode(json.dumps(session_data).encode("utf-8"))
     signed_session = TimestampSigner(secret_key).sign(encoded_session)
     client.cookies.set("ogs_sentinel_session", signed_session.decode("utf-8"))
@@ -141,6 +144,57 @@ def _seed_detector_static_baseline(
     evaluation = evaluate_page_against_baseline(db_session, site, baseline_artifact)
     assert evaluation.is_baseline_created is True
     return site, baseline_html
+
+
+def test_only_admin_can_create_sites(client: TestClient, test_settings: Settings) -> None:
+    payload = {"name": "Role portal", "root_url": "https://role-portal.ogs.it"}
+    _set_signed_session_cookie(
+        client,
+        {"user": {"email": "operator@ogs.it", "roles": ["Operator"]}},
+        test_settings.SECRET_KEY,
+    )
+    assert client.post("/api/v1/sites", json=payload).status_code == 403
+
+    _set_signed_session_cookie(
+        client,
+        {"user": {"email": "admin@ogs.it", "roles": ["Admin"]}},
+        test_settings.SECRET_KEY,
+    )
+    created = client.post("/api/v1/sites", json=payload)
+    assert created.status_code == 201
+    site_id = created.json()["id"]
+
+    _set_signed_session_cookie(
+        client,
+        {"user": {"email": "operator@ogs.it", "roles": ["Operator"]}},
+        test_settings.SECRET_KEY,
+    )
+    assert client.patch(f"/api/v1/sites/{site_id}", json={"name": "Updated by Operator"}).status_code == 200
+
+
+def test_help_readme_is_available_to_authenticated_users(
+    client: TestClient,
+    test_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    response = client.get("/api/v1/help/readme")
+    assert response.status_code == 200
+    assert response.json()["content"].startswith("# OGS Web Integrity Sentinel (v2.9.2)")
+
+    _set_signed_session_cookie(
+        client,
+        {"user": {"email": "viewer@ogs.it", "roles": ["Viewer"]}},
+        test_settings.SECRET_KEY,
+    )
+    viewer_response = client.get("/api/v1/help/readme")
+    assert viewer_response.status_code == 200
+    assert viewer_response.json()["content"] == response.json()["content"]
+
+    monkeypatch.setattr("app.api.v1.help.README_PATH", tmp_path / "missing-README.md")
+    missing = client.get("/api/v1/help/readme")
+    assert missing.status_code == 404
+    assert "README.md non è disponibile" in missing.json()["detail"]
 
 
 def test_entra_auth_requires_explicit_valid_application_roles(
@@ -575,6 +629,8 @@ def test_cron_migration_backfill_and_rollback(tmp_path: Path, caplog: pytest.Log
 
 def test_cron_api_and_scheduler(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     scheduler = SentinelScheduler()
+    rome = ZoneInfo("Europe/Rome")
+    assert scheduler.scheduler.timezone == rome
     monkeypatch.setattr("app.api.v1.sites.sentinel_scheduler", scheduler)
     cron = {
         "cron_minute": " */15 ", "cron_hour": "8-18", "cron_day": "1,15",
@@ -595,11 +651,11 @@ def test_cron_api_and_scheduler(client: TestClient, monkeypatch: pytest.MonkeyPa
             job = scheduler.scheduler.get_job(job_id)
             assert job is not None and isinstance(job.trigger, CronTrigger)
             assert str(job.trigger) == "cron[month='*', day='1,15', day_of_week='mon-fri', hour='8-18', minute='*/15']"
-            assert str(job.trigger.timezone) == "UTC"
-            first = job.trigger.get_next_fire_time(None, datetime(2026, 6, 15, 8, 1, tzinfo=timezone.utc))
-            assert first == datetime(2026, 6, 15, 8, 15, tzinfo=timezone.utc)
-            assert job.trigger.get_next_fire_time(None, datetime(2026, 8, 15, 8, 1, tzinfo=timezone.utc)) == datetime(
-                2026, 9, 1, 8, 0, tzinfo=timezone.utc
+            assert str(job.trigger.timezone) == "Europe/Rome"
+            first = job.trigger.get_next_fire_time(None, datetime(2026, 6, 15, 8, 1, tzinfo=rome))
+            assert first == datetime(2026, 6, 15, 8, 15, tzinfo=rome)
+            assert job.trigger.get_next_fire_time(None, datetime(2026, 8, 15, 8, 1, tzinfo=rome)) == datetime(
+                2026, 9, 1, 8, 0, tzinfo=rome
             )
             patch = client.patch(f"/api/v1/sites/{site_id}", json={"cron_hour": "9-17"})
             assert patch.status_code == 200 and patch.json()["cron_expression"] == "*/15 9-17 1,15 * mon-fri"
@@ -634,6 +690,33 @@ def test_cron_api_and_scheduler(client: TestClient, monkeypatch: pytest.MonkeyPa
             await asyncio.sleep(0)
 
     asyncio.run(run())
+
+
+def test_scheduler_timezone_configuration_and_dst(monkeypatch: pytest.MonkeyPatch) -> None:
+    default_settings = Settings(_env_file=None)
+    assert default_settings.SCHEDULER_TIMEZONE == "Europe/Rome"
+    assert get_scheduler_timezone(default_settings) == ZoneInfo("Europe/Rome")
+
+    custom_settings = Settings(_env_file=None, SCHEDULER_TIMEZONE="America/New_York")
+    assert get_scheduler_timezone(custom_settings) == ZoneInfo("America/New_York")
+    monkeypatch.setattr("app.core.config.get_settings", lambda: custom_settings)
+    assert SentinelScheduler().scheduler.timezone == ZoneInfo("America/New_York")
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, SCHEDULER_TIMEZONE="Not/A_Real_Zone")
+
+    rome = ZoneInfo("Europe/Rome")
+    hourly = CronTrigger(minute="0", timezone=rome)
+    next_hour = hourly.get_next_fire_time(
+        None, datetime(2026, 1, 5, 10, 30, tzinfo=rome)
+    )
+    assert next_hour == datetime(2026, 1, 5, 11, 0, tzinfo=rome)
+
+    daily = CronTrigger(hour="3", minute="0", timezone=rome)
+    after_dst_change = daily.get_next_fire_time(
+        None, datetime(2026, 3, 28, 23, 30, tzinfo=rome)
+    )
+    assert after_dst_change == datetime(2026, 3, 29, 3, 0, tzinfo=rome)
 
 
 def test_fixed_pages_crud_validation_and_root_change(client: TestClient) -> None:
@@ -1849,14 +1932,14 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
     test_settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Health check includes version 2.9.1
+    # Health check includes version 2.9.2
     health_resp = client.get("/health")
     assert health_resp.status_code == 200
-    assert health_resp.json()["version"] == "2.9.1"
+    assert health_resp.json()["version"] == "2.9.2"
 
     index_resp = client.get("/")
     assert index_resp.status_code == 200
-    assert "/static/app.js?v=2.9.1" in index_resp.text
+    assert "/static/app.js?v=2.9.2" in index_resp.text
 
     # GET /api/v1/sites/languages returns full catalog (must not collide with /{site_id})
     langs_resp = client.get("/api/v1/sites/languages")
@@ -2567,6 +2650,31 @@ def test_smtp_uses_active_environment_settings(
 
 def test_notification_preview_markup_and_site_field_order(client: TestClient) -> None:
     soup = BeautifulSoup(client.get("/").text, "html.parser")
+    help_button = soup.find("button", string="? Help")
+    assert help_button is not None and help_button.get("@click") == "openHelp($event.currentTarget)"
+    settings_button = soup.find("button", attrs={"@click": "openGeneralSettings()"})
+    assert settings_button is not None and settings_button.find("span").string == "Settings"
+    assert client.get("/").text.index("openGeneralSettings()") < client.get("/").text.index("openHelp(")
+    help_modal = soup.find("section", attrs={"role": "dialog", "aria-labelledby": "help-dialog-title"})
+    assert help_modal is not None
+    assert help_modal.find("div", attrs={"class": lambda value: value and "overflow-y-auto" in value})
+    assert help_modal.find("pre", attrs={"x-text": "readmeContent"}) is not None
+
+    diff_trigger = soup.find("button", string="Dettaglio differenze")
+    assert diff_trigger is not None and "inspectPageResult(row" in diff_trigger.get("@click.stop")
+    diff_modal = soup.find("template", attrs={"x-if": "selectedPageResult && diffDetailOpen"})
+    assert diff_modal is not None
+    diff_dialog = diff_modal.find(attrs={"role": "dialog", "aria-modal": "true"})
+    assert diff_dialog is not None and "overflow-y-auto" in diff_dialog.get("class", [])
+    diff_overlay = diff_modal.find("div", attrs={"@click.self": "closeDiffDetail()"})
+    assert diff_overlay is not None and diff_overlay.get("@keydown.escape.window") == "closeDiffDetail()"
+    current_image = diff_modal.find("img", attrs={"alt": "Screenshot attuale"})
+    baseline_image = diff_modal.find("img", attrs={"alt": "Screenshot baseline"})
+    assert current_image is not None and baseline_image is not None
+    assert current_image.get("class") == baseline_image.get("class")
+    assert current_image.find_parent("div", class_="max-h-96 overflow-y-auto p-2 flex justify-center") is not None
+    assert baseline_image.find_parent("div", class_="max-h-96 overflow-y-auto p-2 flex justify-center") is not None
+
     form = soup.find("form", attrs={"@submit.prevent": "saveSite()"})
     assert form is not None
     assert form.get("@invalid.capture") == "handleSiteFormInvalid($event)"
@@ -2744,7 +2852,7 @@ def test_dashboard_version_sorting_and_combined_filters() -> None:
                 window.fetch = async () => ({
                     status: 200, ok: true,
                     headers: {get: () => 'application/json'},
-                    json: async () => ({version: '2.9.1'})
+                    json: async () => ({version: '2.9.2'})
                 });
                 const app = sentinelApp();
                 await app.loadAppVersion();
@@ -2835,7 +2943,7 @@ def test_dashboard_version_sorting_and_combined_filters() -> None:
                 };
             }""")
             assert result == {
-                "version": "2.9.1",
+                "version": "2.9.2",
                 "sorted": [1, 2, 3, 4, 6, 8, 5, 7],
                 "filtered": [6],
                 "suspended": [7],

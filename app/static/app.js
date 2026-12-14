@@ -1,5 +1,5 @@
 /**
- * OGS Web Integrity Sentinel (v2.9.1) - Alpine.js SPA Controller
+ * OGS Web Integrity Sentinel (v2.9.2) - Alpine.js SPA Controller
  * Consumes exclusively /api/v1/* endpoints.
  */
 function sentinelApp() {
@@ -47,6 +47,8 @@ function sentinelApp() {
     scanDetail: null,
     pageSimulationSummaries: new Map(),
     selectedPageResult: null,
+    diffDetailOpen: false,
+    diffReturnFocus: null,
     activeTextTab: "diff",
     artifactLines: [],
     loadingArtifactText: false,
@@ -59,6 +61,11 @@ function sentinelApp() {
     editingSiteId: null,
     loadingSiteForm: false,
     savingSite: false,
+    helpOpen: false,
+    readmeContent: "",
+    readmeError: null,
+    readmeLoading: false,
+    helpReturnFocus: null,
     siteForm: {
       name: "",
       root_url: "",
@@ -897,10 +904,45 @@ function sentinelApp() {
       }
     },
 
-    async inspectPageResult(row) {
+    async inspectPageResult(row, triggerElement = null) {
+      this.diffReturnFocus = triggerElement || document.activeElement;
+      this.diffDetailOpen = true;
       this.selectedPageResult = row;
       this.artifactCacheBuster = Date.now();
       await this.loadArtifactText(row.id, "diff");
+    },
+
+    closeDiffDetail() {
+      this.diffDetailOpen = false;
+      const returnFocus = this.diffReturnFocus;
+      this.diffReturnFocus = null;
+      if (returnFocus?.isConnected) returnFocus.focus();
+    },
+
+    async openHelp(triggerElement = null) {
+      this.helpReturnFocus = triggerElement || document.activeElement;
+      this.helpOpen = true;
+      this.readmeLoading = true;
+      this.readmeError = null;
+      this.readmeContent = "";
+      try {
+        const response = await this.apiFetch("/api/v1/help/readme");
+        if (!response || typeof response.content !== "string") {
+          throw new Error("Risposta della guida non valida.");
+        }
+        this.readmeContent = response.content;
+      } catch (err) {
+        this.readmeError = `Guida non disponibile: ${err.message}`;
+      } finally {
+        this.readmeLoading = false;
+      }
+    },
+
+    closeHelp() {
+      this.helpOpen = false;
+      const returnFocus = this.helpReturnFocus;
+      this.helpReturnFocus = null;
+      if (returnFocus?.isConnected) returnFocus.focus();
     },
 
     async loadArtifactText(pageResultId, artifactType) {

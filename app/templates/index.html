@@ -203,6 +203,7 @@
                 </svg>
                 <span>Settings</span>
               </button>
+              <button type="button" @click="openHelp($event.currentTarget)" aria-label="Apri la guida README" title="Apri la guida README" class="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 shadow-sm transition">? Help</button>
               </div>
             </div>
 
@@ -613,7 +614,7 @@
                         <span x-text="row.llm_risk_score !== null ? row.llm_risk_score + ' / 100' : '-'"></span>
                       </td>
                       <td class="px-5 py-3.5 whitespace-nowrap w-36 text-right text-xs">
-                        <button class="text-sky-600 font-semibold hover:underline">Apri Pannello</button>
+                        <button type="button" @click.stop="inspectPageResult(row, $event.currentTarget)" class="text-sky-600 font-semibold hover:underline">Dettaglio differenze</button>
                       </td>
                     </tr>
                   </template>
@@ -625,8 +626,10 @@
           <!-- ============================================================= -->
           <!-- PANNELLO ISPETTIVO PAGINA / LINGUA                            -->
           <!-- ============================================================= -->
-          <template x-if="selectedPageResult">
-            <div class="bg-white rounded-xl border-2 border-sky-200 shadow-md p-6 space-y-6">
+          <template x-if="selectedPageResult && diffDetailOpen">
+            <div class="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 overflow-hidden" @click.self="closeDiffDetail()" @keydown.escape.window="closeDiffDetail()">
+              <div x-ref="diffDialog" x-effect="$nextTick(() => $refs.diffDialog?.focus())" role="dialog" aria-modal="true" aria-labelledby="diff-dialog-title" tabindex="-1" @click.stop class="bg-white rounded-xl border-2 border-sky-200 shadow-xl max-w-7xl w-full max-h-[95vh] overflow-y-auto p-4 sm:p-6 outline-none">
+                <div class="space-y-6">
               <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 border-b border-slate-200 pb-4">
                 <div>
                   <div class="flex flex-wrap items-center gap-2">
@@ -637,7 +640,7 @@
                     <template x-if="selectedPageResult.language !== scanDetail?.site_static_language">
                       <span class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-50 text-amber-800 border border-amber-200" x-text="'Confronto vs Baseline Statica (' + scanDetail?.site_static_language + ')'"></span>
                     </template>
-                    <h3 class="text-base font-semibold text-slate-900 break-all" x-text="selectedPageResult.page_url"></h3>
+                    <h3 id="diff-dialog-title" class="text-base font-semibold text-slate-900 break-all" x-text="selectedPageResult.page_url"></h3>
                   </div>
                   <p class="text-xs text-slate-500 mt-1">
                     Diff testuale: <strong x-text="selectedPageResult.diff_ratio.toFixed(2) + '%'"></strong> ·
@@ -656,10 +659,13 @@
                     <span x-text="approvingBaseline ? 'Salvataggio...' : '✓ Approva come Nuova Baseline'"></span>
                   </button>
                   <button
-                    @click="selectedPageResult = null"
+                    type="button"
+                    @click="closeDiffDetail()"
+                    aria-label="Chiudi dettaglio differenze"
+                    title="Chiudi dettaglio differenze"
                     class="px-3 py-2 rounded-lg border border-slate-200 text-xs font-medium text-slate-600 hover:bg-slate-50"
                   >
-                    Chiudi Pannello
+                    ✕
                   </button>
                 </div>
               </div>
@@ -741,7 +747,7 @@
                         Apri Full-Size ↗
                       </a>
                     </div>
-                    <div class="max-h-96 overflow-y-auto p-2 flex justify-center items-center min-h-[200px]">
+                    <div class="max-h-96 overflow-y-auto p-2 flex justify-center">
                       <template x-if="selectedPageResult.has_baseline">
                         <img
                           :src="'/api/v1/artifacts/' + selectedPageResult.id + '/screenshot?source=baseline&v=' + artifactCacheBuster"
@@ -802,6 +808,8 @@
                     </div>
                   </template>
                 </div>
+              </div>
+            </div>
               </div>
             </div>
           </template>
@@ -869,6 +877,35 @@
       </div>
     </template>
   </main>
+
+  <div
+    x-show="helpOpen"
+    x-cloak
+    class="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4"
+    @click.self="closeHelp()"
+    @keydown.escape.window="closeHelp()"
+  >
+    <section
+      x-ref="helpDialog"
+      x-effect="if (helpOpen) $nextTick(() => $refs.helpDialog?.focus())"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="help-dialog-title"
+      tabindex="-1"
+      @click.stop
+      class="bg-white rounded-xl border border-slate-200 shadow-xl max-w-5xl w-full max-h-[90vh] flex flex-col outline-none"
+    >
+      <div class="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+        <h2 id="help-dialog-title" class="text-base font-semibold text-slate-900">Help — README</h2>
+        <button type="button" @click="closeHelp()" aria-label="Chiudi guida" title="Chiudi guida" class="text-slate-400 hover:text-slate-600">✕</button>
+      </div>
+      <div class="p-6 overflow-y-auto">
+        <p x-show="readmeLoading" class="text-sm text-slate-500">Caricamento guida...</p>
+        <p x-show="readmeError" class="text-sm text-rose-700" x-text="readmeError"></p>
+        <pre x-show="!readmeLoading && !readmeError" class="whitespace-pre-wrap break-words font-sans text-sm text-slate-700" x-text="readmeContent"></pre>
+      </div>
+    </section>
+  </div>
 
   <!-- ===================================================================== -->
   <!-- MODALE AGGIUNGI / MODIFICA SITO                                       -->
@@ -1195,6 +1232,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=2.9.1"></script>
+  <script src="/static/app.js?v=2.9.2"></script>
 </body>
 </html>

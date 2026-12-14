@@ -124,7 +124,7 @@ def get_site(
 def create_site(
     payload: SiteCreate,
     db: Session = Depends(get_db),
-    _: AuthenticatedUser = Depends(require_roles(["Admin", "Operator"])),
+    _: AuthenticatedUser = Depends(require_roles(["Admin"])),
 ) -> SiteResponse:
     """Register a new monitored website and schedule periodic integrity checks."""
     if payload.notification_list_id is not None and db.get(DistributionList, payload.notification_list_id) is None:

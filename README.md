@@ -1,8 +1,16 @@
-# OGS Web Integrity Sentinel (v2.9.1)
+# OGS Web Integrity Sentinel (v2.9.2)
 
 Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale multi-lingua e verifica semantica contestuale tramite LLM per i portali web e le piattaforme operative dell'**OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)**.
 
 ---
+
+## Novità della Versione 2.9.2 (Schema DB v14)
+
+- Solo il ruolo **Admin** può creare siti, anche tramite `POST /api/v1/sites`; Operator mantiene i permessi esistenti di modifica e scansione, mentre l'eliminazione resta riservata ad Admin. Il pulsante **+ Aggiungi Sito** resta visibile ma disabilitato per Operator.
+- I campi cron sono interpretati nel fuso IANA `Europe/Rome` per default, sia dalla validazione sia dallo scheduler. Per cambiarlo impostare `SCHEDULER_TIMEZONE` in `.env` o nell'ambiente, ad esempio `America/New_York`; i valori cron restano invariati e gli orari locali seguono le regole DST gestite da APScheduler. Riavviare l'app dopo aver cambiato il fuso.
+- Il pannello ispettivo di diff si apre in un popup con scroll interno e chiusura tramite pulsante, click sullo sfondo o `Esc`. Mantiene diff/artefatti, analisi LLM, approvazione baseline e confronto screenshot. Le immagini attuale e baseline hanno le stesse classi di ridimensionamento proporzionale e contenitori scorrevoli.
+- Il pulsante **? Help**, accessibile a tutti gli utenti autenticati, carica la versione installata del README da `GET /api/v1/help/readme`; il contenuto è mostrato in un popup scorrevole. Se il file non è incluso nell'installazione, l'interfaccia espone un messaggio di indisponibilità.
+- Nessuna modifica allo schema database v14.
 
 ## Novità della Versione 2.9.1 (Schema DB v14)
 
