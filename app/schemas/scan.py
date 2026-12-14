@@ -20,6 +20,7 @@ class ScanPageResultResponse(BaseModel):
     compared_baseline_language: str | None = None
     http_status: int | None = None
     is_baseline_created: bool
+    baseline_promoted: bool = False
     heuristic_changed: bool
     diff_ratio: float
     visual_diff_distance: int | None = None
@@ -32,9 +33,13 @@ class ScanPageResultResponse(BaseModel):
     normalized_text_path: str
     screenshot_path: str
     diff_patch_path: str | None = None
+    baseline_screenshot_path: str | None = None
+    baseline_raw_html_path: str | None = None
+    baseline_normalized_text_path: str | None = None
+    baseline_content_hash: str | None = None
+    baseline_approved_by: str | None = None
     has_baseline: bool = False
     baseline_updated_at: datetime | None = None
-    baseline_approved_by: str | None = None
     created_at: datetime
 
 
@@ -49,6 +54,10 @@ class ScanSummaryResponse(BaseModel):
     status: str
     overall_verdict: str
     languages_used: list[str]
+    site_static_language: str | None = None
+    random_languages_count: int | None = None
+    simulated_agents_count: int | None = None
+    simulated_referers_count: int | None = None
     simulated_agents: list[dict[str, str]] | None = None
     simulated_referers: list[dict[str, str]] | None = None
     pages_scanned: int
@@ -75,7 +84,6 @@ class ScanDetailResponse(ScanSummaryResponse):
 
     site_name: str
     site_root_url: str
-    site_static_language: str
     page_results: list[ScanPageResultResponse]
 
 
@@ -89,6 +97,7 @@ class ScanNotificationPreviewResponse(BaseModel):
     subject: str
     recipients: list[str]
     html_body: str
+    text_body: str = ""
 
 
 class BaselineApproveResponse(BaseModel):

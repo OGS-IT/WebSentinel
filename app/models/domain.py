@@ -88,6 +88,7 @@ class MonitoredSite(Base):
     )
     simulated_agents_count: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     simulated_referers_count: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    save_coherent_as_baseline: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     evaluate_random_languages_with_llm: Mapped[bool] = mapped_column(
         Boolean, default=True, nullable=False
     )
@@ -199,6 +200,10 @@ class ScanExecution(Base):
     languages_used: Mapped[list[str]] = mapped_column(
         JSON, nullable=False, default=list
     )
+    static_language: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    random_languages_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    simulated_agents_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    simulated_referers_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     simulated_agents: Mapped[list[dict[str, str]] | None] = mapped_column(JSON, nullable=True)
     simulated_referers: Mapped[list[dict[str, str]] | None] = mapped_column(JSON, nullable=True)
     pages_scanned: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -210,6 +215,9 @@ class ScanExecution(Base):
     notification_preview_subject: Mapped[str | None] = mapped_column(String(500), nullable=True)
     notification_preview_recipients: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     notification_preview_html: Mapped[str | None] = mapped_column(
+        Text().with_variant(MEDIUMTEXT(), "mysql", "mariadb"), nullable=True
+    )
+    notification_preview_text: Mapped[str | None] = mapped_column(
         Text().with_variant(MEDIUMTEXT(), "mysql", "mariadb"), nullable=True
     )
 
@@ -225,7 +233,7 @@ class ScanExecution(Base):
 
 
 class ScanPageResult(Base):
-    """Per-page, per-language detection result within a ScanExecution."""
+    """Detection result and baseline snapshot for one page capture."""
 
     __tablename__ = "scan_page_results"
     __table_args__ = MYSQL_TABLE_ARGS
@@ -245,6 +253,7 @@ class ScanPageResult(Base):
     is_baseline_created: Mapped[bool] = mapped_column(
         Boolean, default=False, nullable=False
     )
+    baseline_promoted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     heuristic_changed: Mapped[bool] = mapped_column(
         Boolean, default=False, nullable=False
     )
@@ -261,6 +270,12 @@ class ScanPageResult(Base):
     normalized_text_path: Mapped[str] = mapped_column(String(512), nullable=False)
     screenshot_path: Mapped[str] = mapped_column(String(512), nullable=False)
     diff_patch_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    baseline_screenshot_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    baseline_raw_html_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    baseline_normalized_text_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    baseline_content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    baseline_updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    baseline_approved_by: Mapped[str | None] = mapped_column(String(150), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=utcnow, nullable=False
     )

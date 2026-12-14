@@ -17,7 +17,7 @@ from app.models.domain import DistributionList, SchemaVersion, utcnow
 
 logger = logging.getLogger(__name__)
 
-TARGET_SCHEMA_VERSION: int = 11
+TARGET_SCHEMA_VERSION: int = 15
 BASELINE_V1_DESCRIPTION: str = "Baseline v1.0.0 schema"
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -573,6 +573,135 @@ def _downgrade_v11_to_v10(conn: Connection, inspector: Inspector) -> None:
             drop_column(conn, table, column)
 
 
+def _upgrade_v11_to_v12(conn: Connection, inspector: Inspector) -> None:
+    _ = inspector
+    add_column(conn, "monitored_sites", "save_coherent_as_baseline",
+               "BOOLEAN NOT NULL DEFAULT 0", "BOOLEAN NOT NULL DEFAULT 0")
+
+
+def _downgrade_v12_to_v11(conn: Connection, inspector: Inspector) -> None:
+    _ = inspector
+    drop_column(conn, "monitored_sites", "save_coherent_as_baseline")
+
+
+def _upgrade_v12_to_v13(conn: Connection, inspector: Inspector) -> None:
+    _ = inspector
+    add_column(conn, "scan_page_results", "baseline_promoted",
+               "BOOLEAN NOT NULL DEFAULT 0", "BOOLEAN NOT NULL DEFAULT 0")
+
+
+def _downgrade_v13_to_v12(conn: Connection, inspector: Inspector) -> None:
+    _ = inspector
+    drop_column(conn, "scan_page_results", "baseline_promoted")
+
+
+def _upgrade_v13_to_v14(conn: Connection, inspector: Inspector) -> None:
+    _ = inspector
+    columns = (
+        ("static_language", "VARCHAR(16) NULL"),
+        ("random_languages_count", "INTEGER NULL"),
+        ("simulated_agents_count", "INTEGER NULL"),
+        ("simulated_referers_count", "INTEGER NULL"),
+    )
+    for column, definition in columns:
+        add_column(conn, "scan_executions", column, definition, definition)
+
+    if not table_exists(conn, "scan_executions") or not table_exists(conn, "monitored_sites"):
+        return
+
+    conn.execute(
+        text(
+            "UPDATE scan_executions SET static_language = "
+            "(SELECT static_language FROM monitored_sites "
+            "WHERE monitored_sites.id = scan_executions.site_id) "
+            "WHERE static_language IS NULL"
+        )
+    )
+
+    json_length = (
+        "JSON_LENGTH"
+        if conn.dialect.name in {"mysql", "mariadb"}
+        else "json_array_length"
+    )
+    languages_expr = (
+        f"CASE WHEN {json_length}(languages_used) > 0 "
+        f"THEN {json_length}(languages_used) - 1 END"
+        if column_exists(conn, "scan_executions", "languages_used")
+        else "NULL"
+    )
+    conn.execute(
+        text(
+            "UPDATE scan_executions SET random_languages_count = COALESCE("
+            f"{languages_expr}, "
+            "(SELECT random_languages_count FROM monitored_sites "
+            "WHERE monitored_sites.id = scan_executions.site_id)) "
+            "WHERE random_languages_count IS NULL"
+        )
+    )
+    for column in ("simulated_agents_count", "simulated_referers_count"):
+        source_column = column.removesuffix("_count")
+        source_expr = (
+            f"{json_length}({source_column})"
+            if column_exists(conn, "scan_executions", source_column)
+            else "NULL"
+        )
+        conn.execute(
+            text(
+                f"UPDATE scan_executions SET {column} = COALESCE("
+                f"{source_expr}, "
+                f"(SELECT {column} FROM monitored_sites "
+                "WHERE monitored_sites.id = scan_executions.site_id)) "
+                f"WHERE {column} IS NULL"
+            )
+        )
+
+
+def _downgrade_v14_to_v13(conn: Connection, inspector: Inspector) -> None:
+    _ = inspector
+    for column in (
+        "simulated_referers_count",
+        "simulated_agents_count",
+        "random_languages_count",
+        "static_language",
+    ):
+        drop_column(conn, "scan_executions", column)
+
+
+def _upgrade_v14_to_v15(conn: Connection, inspector: Inspector) -> None:
+    _ = inspector
+    snapshot_columns = (
+        ("baseline_screenshot_path", "VARCHAR(512) NULL"),
+        ("baseline_raw_html_path", "VARCHAR(512) NULL"),
+        ("baseline_normalized_text_path", "VARCHAR(512) NULL"),
+        ("baseline_content_hash", "VARCHAR(64) NULL"),
+        ("baseline_updated_at", "DATETIME NULL"),
+        ("baseline_approved_by", "VARCHAR(150) NULL"),
+    )
+    for column, definition in snapshot_columns:
+        add_column(conn, "scan_page_results", column, definition, definition)
+    add_column(
+        conn,
+        "scan_executions",
+        "notification_preview_text",
+        "MEDIUMTEXT NULL",
+        "TEXT NULL",
+    )
+
+
+def _downgrade_v15_to_v14(conn: Connection, inspector: Inspector) -> None:
+    _ = inspector
+    drop_column(conn, "scan_executions", "notification_preview_text")
+    for column in (
+        "baseline_approved_by",
+        "baseline_updated_at",
+        "baseline_content_hash",
+        "baseline_normalized_text_path",
+        "baseline_raw_html_path",
+        "baseline_screenshot_path",
+    ):
+        drop_column(conn, "scan_page_results", column)
+
+
 MIGRATIONS: list[MigrationRevision] = [
     MigrationRevision(
         version=2,
@@ -634,7 +763,30 @@ MIGRATIONS: list[MigrationRevision] = [
         upgrade=_upgrade_v10_to_v11,
         downgrade=_downgrade_v11_to_v10,
     ),
-
+    MigrationRevision(
+        version=12,
+        description="Add automatic COHERENT baseline setting to monitored_sites",
+        upgrade=_upgrade_v11_to_v12,
+        downgrade=_downgrade_v12_to_v11,
+    ),
+    MigrationRevision(
+        version=13,
+        description="Track scan results promoted to a new static baseline",
+        upgrade=_upgrade_v12_to_v13,
+        downgrade=_downgrade_v13_to_v12,
+    ),
+    MigrationRevision(
+        version=14,
+        description="Snapshot per-scan simulation settings for per-page selection",
+        upgrade=_upgrade_v13_to_v14,
+        downgrade=_downgrade_v14_to_v13,
+    ),
+    MigrationRevision(
+        version=15,
+        description="Snapshot comparison baselines and persist complete notification previews",
+        upgrade=_upgrade_v14_to_v15,
+        downgrade=_downgrade_v15_to_v14,
+    ),
 ]
 
 

@@ -1,10 +1,11 @@
 """Pydantic schemas for MonitoredSite CRUD, locale options, and scan trigger operations."""
 
-from datetime import datetime, timezone
+from datetime import datetime
 
 from apscheduler.triggers.cron import CronTrigger
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 
+from app.core.config import get_scheduler_timezone
 from app.core.locales import (
     DEFAULT_RANDOM_LANGUAGES_COUNT,
     DEFAULT_STATIC_LANGUAGE,
@@ -20,11 +21,12 @@ def _validate_cron_fields(
     if not all(values):
         raise ValueError("I campi cron non possono essere vuoti.")
     try:
+        scheduler_timezone = get_scheduler_timezone()
         trigger = CronTrigger(
             minute=values[0], hour=values[1], day=values[2], month=values[3],
-            day_of_week=values[4], timezone="UTC",
+            day_of_week=values[4], timezone=scheduler_timezone,
         )
-        next_fire = trigger.get_next_fire_time(None, datetime.now(timezone.utc))
+        next_fire = trigger.get_next_fire_time(None, datetime.now(scheduler_timezone))
     except (ValueError, OverflowError, OSError) as exc:
         raise ValueError(f"Pianificazione cron non valida: {exc}") from exc
     if next_fire is None:
@@ -53,6 +55,7 @@ class SiteBase(BaseModel):
     )
     simulated_agents_count: int = Field(default=1, ge=0, le=20)
     simulated_referers_count: int = Field(default=1, ge=0, le=20)
+    save_coherent_as_baseline: bool = Field(default=False)
     evaluate_random_languages_with_llm: bool = Field(default=True)
     is_active: bool = Field(default=True)
     scan_interval_minutes: int = Field(default=60, ge=1, le=10080)
@@ -114,6 +117,7 @@ class SiteUpdate(BaseModel):
     random_languages_count: int | None = Field(default=None, ge=0, le=50)
     simulated_agents_count: int | None = Field(default=None, ge=0, le=20)
     simulated_referers_count: int | None = Field(default=None, ge=0, le=20)
+    save_coherent_as_baseline: bool | None = None
     evaluate_random_languages_with_llm: bool | None = None
     is_active: bool | None = None
     scan_interval_minutes: int | None = Field(default=None, ge=1, le=10080)
@@ -140,7 +144,10 @@ class SiteUpdate(BaseModel):
             value = getattr(self, field)
             if value is not None:
                 try:
-                    CronTrigger(**{field.removeprefix("cron_"): value})
+                    CronTrigger(
+                        **{field.removeprefix("cron_"): value},
+                        timezone=get_scheduler_timezone(),
+                    )
                 except ValueError as exc:
                     raise ValueError(f"Campo {field} non valido: {exc}") from exc
         return self
@@ -195,6 +202,10 @@ class ScanTriggerResponse(BaseModel):
     status: str
     triggered_by: str
     languages_used: list[str]
+    static_language: str
+    random_languages_count: int
+    simulated_agents_count: int
+    simulated_referers_count: int
     message: str
 
 

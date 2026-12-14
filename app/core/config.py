@@ -3,8 +3,9 @@
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -22,6 +23,7 @@ class Settings(BaseSettings):
     ENVIRONMENT: Literal["development", "staging", "production"] = Field(
         default="development"
     )
+    SCHEDULER_TIMEZONE: str = Field(default="Europe/Rome", min_length=1)
     DEV_AUTH_BYPASS: bool = Field(default=False)
     SECRET_KEY: str = Field(
         default="dev-only-insecure-secret-key-change-in-production-0123456789"
@@ -87,6 +89,16 @@ class Settings(BaseSettings):
     PRODUCTION_SMTP_FROM_EMAIL: str | None = Field(default=None)
     PRODUCTION_SMTP_FROM_NAME: str | None = Field(default=None)
 
+    @field_validator("SCHEDULER_TIMEZONE")
+    @classmethod
+    def validate_scheduler_timezone(cls, value: str) -> str:
+        timezone_name = value.strip()
+        try:
+            ZoneInfo(timezone_name)
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            raise ValueError(f"Fuso orario scheduler non valido: {timezone_name}") from exc
+        return timezone_name
+
     ARTIFACTS_DIR: str = Field(default="data/artifacts")
     MAX_PAGES_PER_SITE: int = Field(default=15, ge=1, le=200)
     CRAWL_DEPTH: int = Field(default=2, ge=0, le=5)
@@ -136,3 +148,9 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     """Return cached Settings singleton."""
     return Settings()
+
+
+def get_scheduler_timezone(settings: Settings | None = None) -> ZoneInfo:
+    """Return the configured IANA timezone used by cron validation and scheduling."""
+    config = settings or get_settings()
+    return ZoneInfo(config.SCHEDULER_TIMEZONE)

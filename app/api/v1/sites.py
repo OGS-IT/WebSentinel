@@ -58,6 +58,7 @@ def _enrich_site_response(db: Session, site: MonitoredSite) -> SiteResponse:
         random_languages_count=random_count,
         simulated_agents_count=site.simulated_agents_count,
         simulated_referers_count=site.simulated_referers_count,
+        save_coherent_as_baseline=site.save_coherent_as_baseline,
         evaluate_random_languages_with_llm=bool(site.evaluate_random_languages_with_llm),
         is_active=bool(site.is_active),
         scan_interval_minutes=site.scan_interval_minutes,
@@ -123,7 +124,7 @@ def get_site(
 def create_site(
     payload: SiteCreate,
     db: Session = Depends(get_db),
-    _: AuthenticatedUser = Depends(require_roles(["Admin", "Operator"])),
+    _: AuthenticatedUser = Depends(require_roles(["Admin"])),
 ) -> SiteResponse:
     """Register a new monitored website and schedule periodic integrity checks."""
     if payload.notification_list_id is not None and db.get(DistributionList, payload.notification_list_id) is None:
@@ -136,6 +137,7 @@ def create_site(
         random_languages_count=int(payload.random_languages_count),
         simulated_agents_count=payload.simulated_agents_count,
         simulated_referers_count=payload.simulated_referers_count,
+        save_coherent_as_baseline=payload.save_coherent_as_baseline,
         evaluate_random_languages_with_llm=bool(payload.evaluate_random_languages_with_llm),
         is_active=bool(payload.is_active),
         scan_interval_minutes=payload.scan_interval_minutes,
@@ -225,7 +227,7 @@ def update_site(
             if value is None:
                 continue
             value = int(value)
-        elif field_name == "evaluate_random_languages_with_llm":
+        elif field_name in {"evaluate_random_languages_with_llm", "save_coherent_as_baseline"}:
             if value is None:
                 continue
             value = bool(value)
@@ -313,6 +315,10 @@ def trigger_site_scan(
         status=scan.status,
         triggered_by=scan.triggered_by,
         languages_used=list(scan.languages_used or []),
+        static_language=scan.static_language or site.static_language,
+        random_languages_count=scan.random_languages_count or 0,
+        simulated_agents_count=scan.simulated_agents_count or 0,
+        simulated_referers_count=scan.simulated_referers_count or 0,
         message="Scansione avviata in background.",
     )
 

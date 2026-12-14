@@ -16,6 +16,7 @@ import httpx
 from bs4 import BeautifulSoup, Comment
 from playwright.async_api import Browser, async_playwright
 
+from app.core.agents import select_agents
 from app.core.config import get_settings
 from app.core.locales import (
     DEFAULT_RANDOM_LANGUAGES_COUNT,
@@ -23,6 +24,7 @@ from app.core.locales import (
     SUPPORTED_LOCALE_CODES,
     is_supported_locale,
 )
+from app.core.referers import select_referers
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +110,7 @@ VOLATILE_TEXT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 
 @dataclass
 class CrawledPageArtifact:
-    """Artifacts saved on disk for a single (page_url, language) capture."""
+    """Artifacts saved on disk for one page, language, agent, and referer capture."""
 
     page_url: str
     language: str
@@ -141,6 +143,20 @@ def select_scan_languages(
     sample_size = min(max(0, requested_count), len(candidate_pool))
     extra_random = random.sample(candidate_pool, sample_size) if sample_size > 0 else []
     return [normalized_static, *extra_random]
+
+
+def select_combination_for_page(
+    static_language: str,
+    random_languages_count: int,
+    simulated_agents_count: int,
+    simulated_referers_count: int,
+) -> tuple[list[str], list[dict[str, str]], list[dict[str, str]]]:
+    """Select one locale, agent, and referer set shared by all captures of a page."""
+    return (
+        select_scan_languages(static_language, random_languages_count),
+        select_agents(simulated_agents_count),
+        select_referers(simulated_referers_count),
+    )
 
 
 def normalize_url(raw_url: str) -> str:
@@ -515,15 +531,17 @@ async def crawl_site(
     root_url: str,
     max_pages: int,
     crawl_depth: int,
-    languages: list[str],
+    static_language: str,
+    random_languages_count: int,
+    simulated_agents_count: int,
+    simulated_referers_count: int,
     should_stop: Callable[[], bool] | None = None,
     fixed_pages: list[str] | None = None,
-    agents: list[dict[str, str]] | None = None,
-    referers: list[dict[str, str]] | None = None,
 ) -> list[CrawledPageArtifact]:
-    """Discover pages using the static reference locale and capture all (page_url, language) pairs."""
+    """Discover pages and independently select the shared simulation set for each page."""
     results: list[CrawledPageArtifact] = []
-    ref_lang = languages[0] if languages else DEFAULT_STATIC_LANGUAGE
+    ref_lang = select_scan_languages(static_language, 0)[0]
+    captured_combinations = 0
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(
@@ -541,18 +559,32 @@ async def crawl_site(
                 fixed_pages=fixed_pages,
             )
             if not discovered_pages:
-                discovered_pages = [normalize_url(root_url)]
+                if should_stop is None or not should_stop():
+                    discovered_pages = [normalize_url(root_url)]
 
-            agent_values = [item["user_agent"] for item in (agents or [])] or [DEFAULT_USER_AGENT]
-            referer_values = [item["referer"] for item in (referers or [])] or [""]
-            logger.info("Scansione %s: %s combinazioni pagina/lingua/agent/referer.",
-                        scan_id, len(discovered_pages) * len(languages) * len(agent_values) * len(referer_values))
-            for page_url in discovered_pages:
-                for lang in languages:
+            for page_index, page_url in enumerate(discovered_pages, start=1):
+                if should_stop is not None and should_stop():
+                    break
+                page_languages, agents, referers = select_combination_for_page(
+                    static_language=static_language,
+                    random_languages_count=random_languages_count,
+                    simulated_agents_count=simulated_agents_count,
+                    simulated_referers_count=simulated_referers_count,
+                )
+                agent_values = [item["user_agent"] for item in agents] or [DEFAULT_USER_AGENT]
+                referer_values = [item["referer"] for item in referers] or [""]
+                page_combinations = len(page_languages) * len(agent_values) * len(referer_values)
+                logger.info(
+                    "Scansione %s pagina %s: %s combinazioni pagina/lingua/agent/referer.",
+                    scan_id,
+                    page_index,
+                    page_combinations,
+                )
+                for lang in page_languages:
                     for agent in agent_values:
                         for referer in referer_values:
                             if should_stop is not None and should_stop():
-                                return results
+                                break
                             artifact = await capture_page_for_language(
                                 browser=browser,
                                 site_id=site_id,
@@ -563,10 +595,20 @@ async def crawl_site(
                                 simulated_referer=referer,
                             )
                             results.append(artifact)
+                            captured_combinations += 1
                             await asyncio.sleep(0.1)
+                        if should_stop is not None and should_stop():
+                            break
+                    if should_stop is not None and should_stop():
+                        break
                 if should_stop is not None and should_stop():
                     break
         finally:
             await browser.close()
 
+    logger.info(
+        "Scansione %s: %s combinazioni di cattura completate.",
+        scan_id,
+        captured_combinations,
+    )
     return results

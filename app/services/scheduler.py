@@ -6,6 +6,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from sqlalchemy import select
 
+from app.core.config import get_scheduler_timezone
 from app.core.database import SessionLocal
 from app.models.domain import MonitoredSite
 from app.services.scanner_service import create_scan_execution, execute_scan_background
@@ -35,7 +36,7 @@ class SentinelScheduler:
     """Manages periodic APScheduler jobs synchronized with MonitoredSite records."""
 
     def __init__(self) -> None:
-        self.scheduler = AsyncIOScheduler(timezone="UTC")
+        self.scheduler = AsyncIOScheduler(timezone=get_scheduler_timezone())
 
     @staticmethod
     def _job_id(site_id: int) -> str:
