@@ -217,6 +217,9 @@ class ScanExecution(Base):
     notification_preview_html: Mapped[str | None] = mapped_column(
         Text().with_variant(MEDIUMTEXT(), "mysql", "mariadb"), nullable=True
     )
+    notification_preview_text: Mapped[str | None] = mapped_column(
+        Text().with_variant(MEDIUMTEXT(), "mysql", "mariadb"), nullable=True
+    )
 
     site: Mapped["MonitoredSite"] = relationship(
         "MonitoredSite", back_populates="scans"
@@ -230,7 +233,7 @@ class ScanExecution(Base):
 
 
 class ScanPageResult(Base):
-    """Detection result for one page, language, agent, and referer capture."""
+    """Detection result and baseline snapshot for one page capture."""
 
     __tablename__ = "scan_page_results"
     __table_args__ = MYSQL_TABLE_ARGS
@@ -267,6 +270,12 @@ class ScanPageResult(Base):
     normalized_text_path: Mapped[str] = mapped_column(String(512), nullable=False)
     screenshot_path: Mapped[str] = mapped_column(String(512), nullable=False)
     diff_patch_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    baseline_screenshot_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    baseline_raw_html_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    baseline_normalized_text_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    baseline_content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    baseline_updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    baseline_approved_by: Mapped[str | None] = mapped_column(String(150), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=utcnow, nullable=False
     )

@@ -17,7 +17,7 @@ from app.models.domain import DistributionList, SchemaVersion, utcnow
 
 logger = logging.getLogger(__name__)
 
-TARGET_SCHEMA_VERSION: int = 14
+TARGET_SCHEMA_VERSION: int = 15
 BASELINE_V1_DESCRIPTION: str = "Baseline v1.0.0 schema"
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -667,6 +667,41 @@ def _downgrade_v14_to_v13(conn: Connection, inspector: Inspector) -> None:
         drop_column(conn, "scan_executions", column)
 
 
+def _upgrade_v14_to_v15(conn: Connection, inspector: Inspector) -> None:
+    _ = inspector
+    snapshot_columns = (
+        ("baseline_screenshot_path", "VARCHAR(512) NULL"),
+        ("baseline_raw_html_path", "VARCHAR(512) NULL"),
+        ("baseline_normalized_text_path", "VARCHAR(512) NULL"),
+        ("baseline_content_hash", "VARCHAR(64) NULL"),
+        ("baseline_updated_at", "DATETIME NULL"),
+        ("baseline_approved_by", "VARCHAR(150) NULL"),
+    )
+    for column, definition in snapshot_columns:
+        add_column(conn, "scan_page_results", column, definition, definition)
+    add_column(
+        conn,
+        "scan_executions",
+        "notification_preview_text",
+        "MEDIUMTEXT NULL",
+        "TEXT NULL",
+    )
+
+
+def _downgrade_v15_to_v14(conn: Connection, inspector: Inspector) -> None:
+    _ = inspector
+    drop_column(conn, "scan_executions", "notification_preview_text")
+    for column in (
+        "baseline_approved_by",
+        "baseline_updated_at",
+        "baseline_content_hash",
+        "baseline_normalized_text_path",
+        "baseline_raw_html_path",
+        "baseline_screenshot_path",
+    ):
+        drop_column(conn, "scan_page_results", column)
+
+
 MIGRATIONS: list[MigrationRevision] = [
     MigrationRevision(
         version=2,
@@ -745,6 +780,12 @@ MIGRATIONS: list[MigrationRevision] = [
         description="Snapshot per-scan simulation settings for per-page selection",
         upgrade=_upgrade_v13_to_v14,
         downgrade=_downgrade_v14_to_v13,
+    ),
+    MigrationRevision(
+        version=15,
+        description="Snapshot comparison baselines and persist complete notification previews",
+        upgrade=_upgrade_v14_to_v15,
+        downgrade=_downgrade_v15_to_v14,
     ),
 ]
 

@@ -12,7 +12,7 @@ from app.core.locales import DEFAULT_STATIC_LANGUAGE, is_supported_locale
 from app.models.domain import DistributionList, MonitoredSite, ScanExecution, ScanPageResult, utcnow
 from app.services.crawler import crawl_site
 from app.services.detector import evaluate_page_against_baseline, save_static_baseline
-from app.services.email_notifier import send_scan_alert_email
+from app.services.email_notifier import send_scan_alert_email, should_send_scan_notification
 from app.services.llm_analyzer import analyze_with_qwen
 
 logger = logging.getLogger(__name__)
@@ -31,6 +31,43 @@ def compute_overall_verdict(page_results: list[ScanPageResult]) -> str:
         elif res.heuristic_changed and res.llm_verdict != "COHERENT":
             has_warning = True
     return "WARNING" if has_warning else "CLEAN"
+
+
+async def _notify_scan_if_needed(
+    db: Session,
+    site: MonitoredSite,
+    scan: ScanExecution,
+    page_results: list[ScanPageResult] | None = None,
+) -> bool:
+    if site.notification_list_id is None:
+        return False
+    distribution_list = db.get(DistributionList, site.notification_list_id)
+    if distribution_list is None:
+        logger.warning("Lista di notifica %s inesistente.", site.notification_list_id)
+        return False
+    recipients = list(distribution_list.recipients or [])
+    if not should_send_scan_notification(site, scan, recipients):
+        return False
+    results = page_results
+    if results is None:
+        results = list(
+            db.execute(
+                select(ScanPageResult)
+                .where(ScanPageResult.scan_id == scan.id)
+                .order_by(ScanPageResult.id.asc())
+            ).scalars()
+        )
+    try:
+        return await send_scan_alert_email(
+            site=site,
+            scan=scan,
+            page_results=results,
+            recipients=recipients,
+            settings=get_settings(),
+        )
+    except Exception:
+        logger.exception("Notifica fallita per scansione %s.", scan.id)
+        return False
 
 
 def create_scan_execution(
@@ -161,17 +198,18 @@ async def execute_scan_background(scan_id: int) -> None:
             db.commit()
             return
 
-        def cancel_if_requested() -> bool:
+        async def cancel_if_requested() -> bool:
             if not is_scan_cancellation_requested(db, scan.id):
                 return False
             scan.status = "CANCELLED"
             scan.finished_at = utcnow()
             scan.error_message = CANCELLED_SCAN_MESSAGE
+            await _notify_scan_if_needed(db, site, scan)
             db.commit()
             logger.info("ScanExecution %s was cancelled by an operator.", scan.id)
             return True
 
-        if cancel_if_requested():
+        if await cancel_if_requested():
             return
 
         reference_language = (
@@ -203,12 +241,12 @@ async def execute_scan_background(scan_id: int) -> None:
             should_stop=lambda: is_scan_cancellation_requested(db, scan.id),
             fixed_pages=list(site.fixed_pages or []),
         )
-        if cancel_if_requested():
+        if await cancel_if_requested():
             return
 
         created_results: list[ScanPageResult] = []
         for artifact in artifacts:
-            if cancel_if_requested():
+            if await cancel_if_requested():
                 return
             evaluation = evaluate_page_against_baseline(db=db, site=site, artifact=artifact)
 
@@ -218,7 +256,7 @@ async def execute_scan_background(scan_id: int) -> None:
             llm_anomalies: list[str] | None = None
 
             if evaluation.should_invoke_llm:
-                if cancel_if_requested():
+                if await cancel_if_requested():
                     return
                 is_random_comparison = artifact.language != reference_language
                 llm_analysis = await analyze_with_qwen(
@@ -240,7 +278,7 @@ async def execute_scan_background(scan_id: int) -> None:
                 llm_risk_score = llm_analysis.risk_score
                 llm_reasoning = llm_analysis.reasoning
                 llm_anomalies = llm_analysis.anomalies
-                if cancel_if_requested():
+                if await cancel_if_requested():
                     return
 
             page_result = ScanPageResult(
@@ -263,6 +301,12 @@ async def execute_scan_background(scan_id: int) -> None:
                 normalized_text_path=artifact.normalized_text_path,
                 screenshot_path=artifact.screenshot_path,
                 diff_patch_path=evaluation.diff_patch_path,
+                baseline_screenshot_path=evaluation.baseline_screenshot_path,
+                baseline_raw_html_path=evaluation.baseline_raw_html_path,
+                baseline_normalized_text_path=evaluation.baseline_normalized_text_path,
+                baseline_content_hash=evaluation.baseline_content_hash,
+                baseline_updated_at=evaluation.baseline_updated_at,
+                baseline_approved_by=evaluation.baseline_approved_by,
                 created_at=utcnow(),
             )
             db.add(page_result)
@@ -282,7 +326,7 @@ async def execute_scan_background(scan_id: int) -> None:
             scan.overall_verdict = compute_overall_verdict(created_results)
             db.commit()
 
-        if cancel_if_requested():
+        if await cancel_if_requested():
             return
 
         now = utcnow()
@@ -291,27 +335,13 @@ async def execute_scan_background(scan_id: int) -> None:
         scan.pages_scanned = len(created_results)
         scan.finished_at = now
         site.last_scan_at = now
-        should_notify = scan.overall_verdict != "CLEAN" and site.notification_list_id is not None
         cfg = get_settings()
-
-        async def notify() -> None:
-            try:
-                dl = db.get(DistributionList, site.notification_list_id)
-                if dl is not None:
-                    await send_scan_alert_email(
-                        site=site, scan=scan, page_results=created_results,
-                        recipients=list(dl.recipients or []), settings=cfg,
-                    )
-                else:
-                    logger.warning("Lista di notifica %s inesistente.", site.notification_list_id)
-            except Exception:
-                logger.exception("Notifica fallita per scansione completata %s.", scan_id)
-
-        if should_notify and cfg.ENVIRONMENT == "development":
-            await notify()
-        db.commit()
-        if should_notify and cfg.ENVIRONMENT != "development":
-            await notify()
+        if cfg.ENVIRONMENT == "development":
+            await _notify_scan_if_needed(db, site, scan, created_results)
+            db.commit()
+        else:
+            db.commit()
+            await _notify_scan_if_needed(db, site, scan, created_results)
             try:
                 db.commit()
             except Exception:
@@ -329,6 +359,9 @@ async def execute_scan_background(scan_id: int) -> None:
             failed_scan.overall_verdict = "ALERT"
             failed_scan.error_message = str(exc)
             failed_scan.finished_at = utcnow()
+            failed_site = db.get(MonitoredSite, failed_scan.site_id)
+            if failed_site is not None:
+                await _notify_scan_if_needed(db, failed_site, failed_scan)
             db.commit()
     finally:
         if ACTIVE_SCAN_CANCEL_EVENTS.get(scan_id) is cancel_event:

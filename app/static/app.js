@@ -1,5 +1,5 @@
 /**
- * OGS Web Integrity Sentinel (v2.9.2) - Alpine.js SPA Controller
+ * OGS Web Integrity Sentinel (v2.9.3) - Alpine.js SPA Controller
  * Consumes exclusively /api/v1/* endpoints.
  */
 function sentinelApp() {
@@ -288,7 +288,7 @@ function sentinelApp() {
           this.selectedSite = await this.apiFetch(`/api/v1/sites/${this.selectedSite.id}`);
           this.syncScanPolling();
           for (const item of this.scanHistory.items) {
-            if (item.status === "COMPLETED" && item.has_notification_preview) {
+            if (item.has_notification_preview) {
               await this.openEmailPreview(item.id);
             }
           }
@@ -414,7 +414,7 @@ function sentinelApp() {
         this.syncScanPolling();
         for (const site of this.sites) {
           const old = previous.get(site.id);
-          if (old && site.last_scan_status === "COMPLETED" && site.last_scan_has_notification_preview &&
+          if (old && site.last_scan_has_notification_preview &&
               (old.last_scan_status === "RUNNING" || old.last_scan_id !== site.last_scan_id ||
                !old.last_scan_has_notification_preview)) {
             await this.openEmailPreview(site.last_scan_id);
@@ -895,7 +895,7 @@ function sentinelApp() {
             this.selectedPageResult = updatedRow;
           }
         }
-        if (data.status === "COMPLETED" && data.has_notification_preview) {
+        if (data.has_notification_preview) {
           await this.openEmailPreview(data.id);
         }
       } catch (err) {

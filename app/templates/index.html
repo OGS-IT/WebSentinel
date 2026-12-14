@@ -759,6 +759,11 @@
                         <p class="text-xs text-slate-500">Baseline statica non ancora presente.</p>
                       </template>
                     </div>
+                    <p
+                      x-show="selectedPageResult.baseline_content_hash || selectedPageResult.baseline_updated_at || selectedPageResult.baseline_approved_by"
+                      class="px-3 py-2 text-[10px] text-slate-500 break-all"
+                      x-text="'Baseline usata: ' + (selectedPageResult.baseline_updated_at || 'data N/D') + ' · Hash: ' + (selectedPageResult.baseline_content_hash || 'N/D') + ' · Approvata da: ' + (selectedPageResult.baseline_approved_by || 'N/D')"
+                    ></p>
                   </div>
                 </div>
               </div>
@@ -1232,6 +1237,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=2.9.2"></script>
+  <script src="/static/app.js?v=2.9.3"></script>
 </body>
 </html>

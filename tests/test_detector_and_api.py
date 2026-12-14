@@ -143,6 +143,9 @@ def _seed_detector_static_baseline(
     )
     evaluation = evaluate_page_against_baseline(db_session, site, baseline_artifact)
     assert evaluation.is_baseline_created is True
+    assert evaluation.baseline_screenshot_path == baseline_artifact.screenshot_path
+    assert evaluation.baseline_raw_html_path == baseline_artifact.raw_html_path
+    assert evaluation.baseline_normalized_text_path == baseline_artifact.normalized_text_path
     return site, baseline_html
 
 
@@ -180,7 +183,7 @@ def test_help_readme_is_available_to_authenticated_users(
 ) -> None:
     response = client.get("/api/v1/help/readme")
     assert response.status_code == 200
-    assert response.json()["content"].startswith("# OGS Web Integrity Sentinel (v2.9.2)")
+    assert response.json()["content"].startswith("# OGS Web Integrity Sentinel (v2.9.3)")
 
     _set_signed_session_cookie(
         client,
@@ -313,15 +316,15 @@ def test_locales_catalog_completeness_and_helpers() -> None:
     assert is_supported_locale("") is False
 
 
-def test_schema_migrations_v1_to_v14_and_downgrade(tmp_path: Path) -> None:
-    assert TARGET_SCHEMA_VERSION == 14
+def test_schema_migrations_v1_to_v15_and_downgrade(tmp_path: Path) -> None:
+    assert TARGET_SCHEMA_VERSION == 15
 
     # 1. Fresh empty database creates and stamps the latest schema.
     fresh_db_url = f"sqlite:///{(tmp_path / 'fresh.db').as_posix()}"
     fresh_engine = build_engine(fresh_db_url)
     final_ver = run_migrations(fresh_engine)
     assert final_ver == TARGET_SCHEMA_VERSION
-    assert get_current_schema_version(fresh_engine) == 14
+    assert get_current_schema_version(fresh_engine) == 15
     with fresh_engine.connect() as conn:
         cols = {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
         assert "context_description" in cols
@@ -333,14 +336,23 @@ def test_schema_migrations_v1_to_v14_and_downgrade(tmp_path: Path) -> None:
         assert "distribution_lists" in inspect(conn).get_table_names()
         scan_cols = {c["name"] for c in inspect(conn).get_columns("scan_executions")}
         assert "cancel_requested" in scan_cols
-        assert {"notification_preview_subject", "notification_preview_recipients", "notification_preview_html"} <= scan_cols
+        assert {
+            "notification_preview_subject", "notification_preview_recipients",
+            "notification_preview_html", "notification_preview_text",
+        } <= scan_cols
         assert {
             "static_language",
             "random_languages_count",
             "simulated_agents_count",
             "simulated_referers_count",
         } <= scan_cols
-        assert "baseline_promoted" in {c["name"] for c in inspect(conn).get_columns("scan_page_results")}
+        page_result_cols = {c["name"] for c in inspect(conn).get_columns("scan_page_results")}
+        assert "baseline_promoted" in page_result_cols
+        assert {
+            "baseline_screenshot_path", "baseline_raw_html_path",
+            "baseline_normalized_text_path", "baseline_content_hash",
+            "baseline_updated_at", "baseline_approved_by",
+        } <= page_result_cols
     with Session(fresh_engine) as session:
         dl = DistributionList(name="SOC", recipients=["soc@ogs.it"])
         site = MonitoredSite(name="Fresh portal", root_url="https://fresh.ogs.it", notification_list=dl)
@@ -407,9 +419,9 @@ def test_schema_migrations_v1_to_v14_and_downgrade(tmp_path: Path) -> None:
         )
 
     assert run_migrations(v1_engine, target_version=5) == 5
-    assert run_migrations(v1_engine) == 14
-    assert get_current_schema_version(v1_engine) == 14
-    assert run_migrations(v1_engine) == 14
+    assert run_migrations(v1_engine) == 15
+    assert get_current_schema_version(v1_engine) == 15
+    assert run_migrations(v1_engine) == 15
     with v1_engine.begin() as conn:
         _upgrade_v6_to_v7(conn, inspect(conn))
         _upgrade_v7_to_v8(conn, inspect(conn))
@@ -450,12 +462,15 @@ def test_schema_migrations_v1_to_v14_and_downgrade(tmp_path: Path) -> None:
     # 3. Downgrade v8 -> v7 removes only the preview columns.
     assert downgrade_migrations(v1_engine, target_version=7) == 7
     with v1_engine.connect() as conn:
-        assert not {"notification_preview_subject", "notification_preview_recipients", "notification_preview_html"} & {
+        assert not {
+            "notification_preview_subject", "notification_preview_recipients",
+            "notification_preview_html", "notification_preview_text",
+        } & {
             c["name"] for c in inspect(conn).get_columns("scan_executions")
         }
         assert "distribution_lists" in inspect(conn).get_table_names()
         assert conn.execute(text("SELECT status FROM scan_executions WHERE id = 1")).scalar_one() == "COMPLETED"
-    assert run_migrations(v1_engine) == 14
+    assert run_migrations(v1_engine) == 15
 
     # Downgrade v7 -> v6 removes notification configuration without losing site data.
     assert downgrade_migrations(v1_engine, target_version=6) == 6
@@ -464,7 +479,7 @@ def test_schema_migrations_v1_to_v14_and_downgrade(tmp_path: Path) -> None:
         assert "distribution_lists" not in inspect(conn).get_table_names()
         assert "fixed_pages" in {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
         assert conn.execute(text("SELECT seq FROM sqlite_sequence WHERE name = 'monitored_sites'")).scalar_one() == 90
-    assert run_migrations(v1_engine) == 14
+    assert run_migrations(v1_engine) == 15
 
     # Downgrade v7 -> v5 preserves the cancellation flag and site data.
     assert downgrade_migrations(v1_engine, target_version=5) == 5
@@ -476,7 +491,7 @@ def test_schema_migrations_v1_to_v14_and_downgrade(tmp_path: Path) -> None:
             c["name"] for c in inspect(conn).get_columns("scan_executions")
         }
         assert conn.execute(text("SELECT name FROM monitored_sites WHERE id = 1")).scalar_one() == "OGS v1 Portal"
-    assert run_migrations(v1_engine) == 14
+    assert run_migrations(v1_engine) == 15
 
     # Roll back through v4 and then all the way to v1.
     assert downgrade_migrations(v1_engine, target_version=4) == 4
@@ -486,7 +501,7 @@ def test_schema_migrations_v1_to_v14_and_downgrade(tmp_path: Path) -> None:
             c["name"] for c in inspect(conn).get_columns("scan_executions")
         }
 
-    assert run_migrations(v1_engine) == 14
+    assert run_migrations(v1_engine) == 15
     assert downgrade_migrations(v1_engine, target_version=1) == 1
     assert downgrade_migrations(v1_engine, target_version=1) == 1
     assert get_current_schema_version(v1_engine) == 1
@@ -507,6 +522,51 @@ def test_schema_migrations_v1_to_v14_and_downgrade(tmp_path: Path) -> None:
         assert versions == [1]
 
     v1_engine.dispose()
+
+
+def test_schema_migration_v14_to_v15_snapshot_columns_and_downgrade(
+    tmp_path: Path,
+) -> None:
+    engine = build_engine(f"sqlite:///{(tmp_path / 'snapshot-v15.db').as_posix()}")
+    assert run_migrations(engine) == 15
+
+    snapshot_columns = {
+        "baseline_screenshot_path",
+        "baseline_raw_html_path",
+        "baseline_normalized_text_path",
+        "baseline_content_hash",
+        "baseline_updated_at",
+        "baseline_approved_by",
+    }
+    with engine.connect() as conn:
+        page_columns = {column["name"] for column in inspect(conn).get_columns("scan_page_results")}
+        scan_columns = {column["name"] for column in inspect(conn).get_columns("scan_executions")}
+        assert snapshot_columns <= page_columns
+        assert "notification_preview_text" in scan_columns
+
+    assert downgrade_migrations(engine, target_version=14) == 14
+    assert downgrade_migrations(engine, target_version=14) == 14
+    with engine.connect() as conn:
+        page_columns = {column["name"] for column in inspect(conn).get_columns("scan_page_results")}
+        scan_columns = {column["name"] for column in inspect(conn).get_columns("scan_executions")}
+        assert not snapshot_columns & page_columns
+        assert "notification_preview_text" not in scan_columns
+
+    assert run_migrations(engine) == 15
+    assert run_migrations(engine) == 15
+    with engine.connect() as conn:
+        page_columns = {column["name"] for column in inspect(conn).get_columns("scan_page_results")}
+        scan_columns = {column["name"] for column in inspect(conn).get_columns("scan_executions")}
+        assert snapshot_columns <= page_columns
+        assert "notification_preview_text" in scan_columns
+        for column in snapshot_columns:
+            definition = next(
+                item for item in inspect(conn).get_columns("scan_page_results")
+                if item["name"] == column
+            )
+            assert definition["nullable"] is True
+
+    engine.dispose()
 
 
 def test_scan_simulation_migration_v13_to_v14_and_downgrade(tmp_path: Path) -> None:
@@ -547,7 +607,7 @@ def test_scan_simulation_migration_v13_to_v14_and_downgrade(tmp_path: Path) -> N
         ):
             conn.execute(text(f"ALTER TABLE scan_executions DROP COLUMN {column}"))
 
-    assert run_migrations(engine) == 14
+    assert run_migrations(engine) == 15
     with engine.connect() as conn:
         values = conn.execute(
             text(
@@ -568,7 +628,7 @@ def test_scan_simulation_migration_v13_to_v14_and_downgrade(tmp_path: Path) -> N
             )
         ).one()
         assert tuple(values) == ("it-IT", 1, 2, 0)
-    assert run_migrations(engine) == 14
+    assert run_migrations(engine) == 15
     assert downgrade_migrations(engine, target_version=13) == 13
     with engine.connect() as conn:
         columns = {column["name"] for column in inspect(conn).get_columns("scan_executions")}
@@ -583,7 +643,7 @@ def test_scan_simulation_migration_v13_to_v14_and_downgrade(tmp_path: Path) -> N
 
 def test_cron_migration_backfill_and_rollback(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     engine = build_engine(f"sqlite:///{(tmp_path / 'cron.db').as_posix()}")
-    assert run_migrations(engine) == 14
+    assert run_migrations(engine) == 15
     with Session(engine) as session:
         for interval in (15, 120, 60, 7, 1440, 0):
             session.add(MonitoredSite(
@@ -597,7 +657,7 @@ def test_cron_migration_backfill_and_rollback(tmp_path: Path, caplog: pytest.Log
     with engine.connect() as conn:
         assert not fields & {column["name"] for column in inspect(conn).get_columns("monitored_sites")}
         assert conn.execute(text("SELECT COUNT(*) FROM monitored_sites")).scalar_one() == 6
-    assert run_migrations(engine) == 14
+    assert run_migrations(engine) == 15
     with engine.begin() as conn:
         rows = conn.execute(text(
             "SELECT scan_interval_minutes, cron_minute, cron_hour, cron_day, cron_month, cron_day_of_week "
@@ -617,7 +677,7 @@ def test_cron_migration_backfill_and_rollback(tmp_path: Path, caplog: pytest.Log
             "SELECT cron_hour FROM monitored_sites WHERE scan_interval_minutes = 120"
         )).scalar_one() == "*"
     assert "non rappresentabile" in caplog.text
-    assert run_migrations(engine) == 14
+    assert run_migrations(engine) == 15
     assert downgrade_migrations(engine, target_version=8) == 8
     with engine.connect() as conn:
         assert conn.execute(text("SELECT COUNT(*) FROM monitored_sites")).scalar_one() == 6
@@ -1095,6 +1155,12 @@ def test_simulation_end_to_end_shared_baseline(
     detail = response.json()
     assert detail["status"] == "COMPLETED" and detail["pages_scanned"] == 4
     assert sum(row["is_baseline_created"] for row in detail["page_results"]) == 1
+    initial_baseline_result = next(row for row in detail["page_results"] if row["is_baseline_created"])
+    assert all(
+        row["baseline_screenshot_path"] == initial_baseline_result["screenshot_path"]
+        and row["baseline_content_hash"]
+        for row in detail["page_results"]
+    )
     assert {(row["simulated_agent"], row["simulated_referer"]) for row in detail["page_results"]} == set(
         product([agent["user_agent"] for agent in agents], [referer["referer"] for referer in referers])
     )
@@ -1103,7 +1169,7 @@ def test_simulation_end_to_end_shared_baseline(
 
 def test_simulation_migration_upgrade_and_downgrade(tmp_path: Path) -> None:
     engine = build_engine(f"sqlite:///{(tmp_path / 'simulation.db').as_posix()}")
-    assert run_migrations(engine) == 14
+    assert run_migrations(engine) == 15
     with Session(engine) as session:
         session.add(MonitoredSite(name="Keep", root_url="https://keep.test"))
         session.commit()
@@ -1111,8 +1177,8 @@ def test_simulation_migration_upgrade_and_downgrade(tmp_path: Path) -> None:
     with engine.connect() as conn:
         assert "simulated_agents_count" not in {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
         assert conn.execute(text("SELECT name FROM monitored_sites")).scalar_one() == "Keep"
-    assert run_migrations(engine) == 14
-    assert run_migrations(engine) == 14
+    assert run_migrations(engine) == 15
+    assert run_migrations(engine) == 15
     with engine.connect() as conn:
         assert tuple(conn.execute(text("SELECT simulated_agents_count, simulated_referers_count FROM monitored_sites")).one()) == (1, 1)
         assert {"simulated_agents", "simulated_referers"} <= {c["name"] for c in inspect(conn).get_columns("scan_executions")}
@@ -1139,7 +1205,7 @@ def test_baseline_promotion_migration_upgrade_and_downgrade(tmp_path: Path) -> N
         assert "baseline_promoted" not in {
             c["name"] for c in inspect(conn).get_columns("scan_page_results")
         }
-    assert run_migrations(engine) == 14
+    assert run_migrations(engine) == 15
     with engine.connect() as conn:
         column = next(
             c for c in inspect(conn).get_columns("scan_page_results")
@@ -1153,13 +1219,13 @@ def test_baseline_promotion_migration_upgrade_and_downgrade(tmp_path: Path) -> N
         assert "baseline_promoted" not in {
             c["name"] for c in inspect(conn).get_columns("scan_page_results")
         }
-    assert run_migrations(engine) == 14
+    assert run_migrations(engine) == 15
     engine.dispose()
 
 
 def test_coherent_baseline_migration_upgrade_and_downgrade(tmp_path: Path) -> None:
     engine = build_engine(f"sqlite:///{(tmp_path / 'coherent.db').as_posix()}")
-    assert run_migrations(engine) == 14
+    assert run_migrations(engine) == 15
     with Session(engine) as session:
         session.add(MonitoredSite(name="Keep", root_url="https://keep.test", save_coherent_as_baseline=True))
         session.commit()
@@ -1167,8 +1233,8 @@ def test_coherent_baseline_migration_upgrade_and_downgrade(tmp_path: Path) -> No
     with engine.connect() as conn:
         assert "save_coherent_as_baseline" not in {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
         assert conn.execute(text("SELECT name FROM monitored_sites")).scalar_one() == "Keep"
-    assert run_migrations(engine) == 14
-    assert run_migrations(engine) == 14
+    assert run_migrations(engine) == 15
+    assert run_migrations(engine) == 15
     with engine.connect() as conn:
         assert conn.execute(text("SELECT save_coherent_as_baseline FROM monitored_sites")).scalar_one() == 0
     engine.dispose()
@@ -1932,14 +1998,14 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
     test_settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Health check includes version 2.9.2
+    # Health check includes version 2.9.3
     health_resp = client.get("/health")
     assert health_resp.status_code == 200
-    assert health_resp.json()["version"] == "2.9.2"
+    assert health_resp.json()["version"] == "2.9.3"
 
     index_resp = client.get("/")
     assert index_resp.status_code == 200
-    assert "/static/app.js?v=2.9.2" in index_resp.text
+    assert "/static/app.js?v=2.9.3" in index_resp.text
 
     # GET /api/v1/sites/languages returns full catalog (must not collide with /{site_id})
     langs_resp = client.get("/api/v1/sites/languages")
@@ -2184,6 +2250,127 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
 
     del_resp = client.delete(f"/api/v1/sites/{site_id}")
     assert del_resp.status_code == 204
+
+
+def test_baseline_artifact_uses_historical_snapshot_after_approval(
+    client: TestClient,
+    db_session: Session,
+    tmp_path: Path,
+) -> None:
+    site = MonitoredSite(
+        name="Historical baseline",
+        root_url="https://historical.ogs.it",
+        static_language="en-US",
+    )
+    db_session.add(site)
+    db_session.commit()
+    scan = ScanExecution(
+        site_id=site.id,
+        status="COMPLETED",
+        overall_verdict="WARNING",
+        static_language="en-US",
+        pages_scanned=1,
+        triggered_by="manual",
+    )
+    db_session.add(scan)
+    db_session.commit()
+    page_url = "https://historical.ogs.it/page"
+    baseline_v1 = _make_artifact(
+        tmp_path / "baseline-v1", site.id, scan.id, page_url, "en-US",
+        "<html><body><h1>Baseline version one</h1></body></html>",
+        png_color=(20, 40, 60),
+    )
+    current_v2 = _make_artifact(
+        tmp_path / "current-v2", site.id, scan.id, page_url, "en-US",
+        "<html><body><h1>Baseline version two</h1></body></html>",
+        png_color=(80, 100, 120),
+    )
+    baseline_hash = detector.compute_sha256(baseline_v1.normalized_text)
+    baseline = PageBaseline(
+        site_id=site.id,
+        page_url=page_url,
+        language="en-US",
+        content_hash=baseline_hash,
+        normalized_text_path=baseline_v1.normalized_text_path,
+        raw_html_path=baseline_v1.raw_html_path,
+        screenshot_path=baseline_v1.screenshot_path,
+        approved_by="baseline-v1-approver",
+        updated_at=utcnow(),
+    )
+    result = ScanPageResult(
+        scan_id=scan.id,
+        page_url=page_url,
+        language="en-US",
+        is_baseline_created=False,
+        heuristic_changed=True,
+        diff_ratio=25.0,
+        llm_invoked=False,
+        raw_html_path=current_v2.raw_html_path,
+        normalized_text_path=current_v2.normalized_text_path,
+        screenshot_path=current_v2.screenshot_path,
+        baseline_screenshot_path=baseline_v1.screenshot_path,
+        baseline_raw_html_path=baseline_v1.raw_html_path,
+        baseline_normalized_text_path=baseline_v1.normalized_text_path,
+        baseline_content_hash=baseline_hash,
+        baseline_updated_at=baseline.updated_at,
+        baseline_approved_by=baseline.approved_by,
+    )
+    db_session.add_all([baseline, result])
+    db_session.commit()
+
+    baseline_image = client.get(
+        f"/api/v1/artifacts/{result.id}/screenshot?source=baseline"
+    )
+    assert baseline_image.status_code == 200
+    assert baseline_image.content == Path(baseline_v1.screenshot_path).read_bytes()
+
+    approved = client.post(f"/api/v1/scans/pages/{result.id}/approve-baseline")
+    assert approved.status_code == 200
+    assert approved.json()["baseline_id"] == baseline.id
+    current_baseline = db_session.get(PageBaseline, baseline.id)
+    assert current_baseline is not None
+    assert current_baseline.screenshot_path == current_v2.screenshot_path
+
+    historical_image = client.get(
+        f"/api/v1/artifacts/{result.id}/screenshot?source=baseline"
+    )
+    assert historical_image.status_code == 200
+    assert historical_image.content == Path(baseline_v1.screenshot_path).read_bytes()
+    historical_html = client.get(
+        f"/api/v1/artifacts/{result.id}/raw_html?source=baseline"
+    )
+    assert historical_html.status_code == 200
+    assert historical_html.text == Path(baseline_v1.raw_html_path).read_text(encoding="utf-8")
+    current_image = client.get(
+        f"/api/v1/artifacts/{result.id}/screenshot?source=current"
+    )
+    assert current_image.status_code == 200
+    assert current_image.content == Path(current_v2.screenshot_path).read_bytes()
+
+    scan_detail = client.get(f"/api/v1/scans/{scan.id}").json()
+    history_row = scan_detail["page_results"][0]
+    assert history_row["baseline_content_hash"] == baseline_hash
+    assert history_row["baseline_approved_by"] == "baseline-v1-approver"
+
+    legacy_result = ScanPageResult(
+        scan_id=scan.id,
+        page_url=page_url,
+        language="en-US",
+        is_baseline_created=False,
+        heuristic_changed=False,
+        diff_ratio=0.0,
+        llm_invoked=False,
+        raw_html_path=current_v2.raw_html_path,
+        normalized_text_path=current_v2.normalized_text_path,
+        screenshot_path=current_v2.screenshot_path,
+    )
+    db_session.add(legacy_result)
+    db_session.commit()
+    legacy_image = client.get(
+        f"/api/v1/artifacts/{legacy_result.id}/screenshot?source=baseline"
+    )
+    assert legacy_image.status_code == 200
+    assert legacy_image.content == Path(current_v2.screenshot_path).read_bytes()
 
 
 def test_site_scan_can_be_stopped_and_duplicate_start_is_rejected(
@@ -2466,7 +2653,10 @@ def test_distribution_list_test_send_disabled_and_rbac(
 def test_notification_email_content_and_smtp(
     verdict: str, test_settings: Settings, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    site = MonitoredSite(id=3, name="Portale <OGS>", root_url="https://ogs.it", static_language="it-IT")
+    site = MonitoredSite(
+        id=3, name="Portale <OGS>", root_url="https://ogs.it",
+        static_language="it-IT", notification_list_id=1,
+    )
     scan = ScanExecution(
         id=42, site_id=3, status="COMPLETED", overall_verdict=verdict,
         triggered_by="manual", languages_used=["it-IT", "en-US"], pages_scanned=3,
@@ -2523,8 +2713,78 @@ def test_notification_email_content_and_smtp(
     assert not asyncio.run(email_notifier.send_scan_alert_email(site, scan, [anomalous], ["soc@ogs.it"], cfg))
 
 
+@pytest.mark.parametrize(
+    ("verdict", "llm_verdict", "heuristic_changed", "recipients"),
+    [
+        ("ALERT", "DEFACED", True, ["soc@ogs.it"]),
+        ("WARNING", "SUSPICIOUS", True, ["soc@ogs.it", "webmaster@ogs.it"]),
+        ("WARNING", None, True, ["soc@ogs.it"]),
+        ("WARNING", None, False, ["soc@ogs.it"]),
+    ],
+)
+def test_development_preview_matches_staging_email_builder(
+    verdict: str,
+    llm_verdict: str | None,
+    heuristic_changed: bool,
+    recipients: list[str],
+    test_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    site = MonitoredSite(
+        id=1, name="Preview match", root_url="https://preview-match.ogs.it",
+        static_language="it-IT", notification_list_id=7,
+    )
+    scan = ScanExecution(
+        id=21, site_id=1, status="COMPLETED", overall_verdict=verdict,
+        triggered_by="scheduler", languages_used=["it-IT", "en-US"],
+        pages_scanned=1, started_at=utcnow(), finished_at=utcnow(),
+    )
+    result = ScanPageResult(
+        page_url="https://preview-match.ogs.it/page",
+        language="en-US",
+        http_status=200,
+        is_baseline_created=False,
+        heuristic_changed=heuristic_changed,
+        diff_ratio=8.5 if heuristic_changed else 0.0,
+        llm_invoked=llm_verdict is not None,
+        llm_verdict=llm_verdict,
+        llm_reasoning="Dettaglio test" if llm_verdict else None,
+        llm_anomalies=["anomalia"] if llm_verdict == "DEFACED" else None,
+    )
+    development = test_settings.model_copy(update={"ENVIRONMENT": "development"})
+    assert asyncio.run(
+        email_notifier.send_scan_alert_email(site, scan, [result], recipients, development)
+    )
+    preview = (
+        scan.notification_preview_subject,
+        scan.notification_preview_text,
+        scan.notification_preview_html,
+        scan.notification_preview_recipients,
+    )
+    assert preview[0] is not None and preview[1] is not None and preview[2] is not None
+    assert preview[3] == recipients
+
+    send_real = AsyncMock(return_value=None)
+    monkeypatch.setattr(email_notifier, "_send_smtp_email", send_real)
+    staging = test_settings.model_copy(
+        update={"ENVIRONMENT": "staging", "SMTP_HOST": "smtp.local"}
+    )
+    assert asyncio.run(
+        email_notifier.send_scan_alert_email(site, scan, [result], recipients, staging)
+    )
+    send_real.assert_awaited_once()
+    sent_recipients, sent_subject, sent_text, sent_html, _ = send_real.await_args.args
+    assert sent_recipients == recipients
+    assert (sent_subject, sent_text, sent_html) == preview[:3]
+    if not heuristic_changed and llm_verdict is None:
+        assert "Nessuna pagina con difformità rilevata." in sent_text
+
+
 def test_notification_uses_smtp_ssl(test_settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
-    site = MonitoredSite(id=1, name="Portal", root_url="https://ogs.it", static_language="en-US")
+    site = MonitoredSite(
+        id=1, name="Portal", root_url="https://ogs.it",
+        static_language="en-US", notification_list_id=1,
+    )
     scan = ScanExecution(id=1, site_id=1, overall_verdict="WARNING", status="COMPLETED",
                          languages_used=[], pages_scanned=0, triggered_by="api", started_at=utcnow())
     server = MagicMock()
@@ -2633,7 +2893,10 @@ def test_smtp_uses_active_environment_settings(
             f"{environment.upper()}_SMTP_PASSWORD": "env-password",
         },
     )
-    site = MonitoredSite(id=1, name="Portal", root_url="https://ogs.it", static_language="en-US")
+    site = MonitoredSite(
+        id=1, name="Portal", root_url="https://ogs.it",
+        static_language="en-US", notification_list_id=1,
+    )
     scan = ScanExecution(id=1, site_id=1, overall_verdict="WARNING", status="COMPLETED",
                          languages_used=[], pages_scanned=0, triggered_by="api", started_at=utcnow())
     server = MagicMock()
@@ -2672,6 +2935,9 @@ def test_notification_preview_markup_and_site_field_order(client: TestClient) ->
     baseline_image = diff_modal.find("img", attrs={"alt": "Screenshot baseline"})
     assert current_image is not None and baseline_image is not None
     assert current_image.get("class") == baseline_image.get("class")
+    assert diff_modal.find(
+        "p", attrs={"x-show": lambda value: value and "baseline_content_hash" in value}
+    ) is not None
     assert current_image.find_parent("div", class_="max-h-96 overflow-y-auto p-2 flex justify-center") is not None
     assert baseline_image.find_parent("div", class_="max-h-96 overflow-y-auto p-2 flex justify-center") is not None
 
@@ -2852,7 +3118,7 @@ def test_dashboard_version_sorting_and_combined_filters() -> None:
                 window.fetch = async () => ({
                     status: 200, ok: true,
                     headers: {get: () => 'application/json'},
-                    json: async () => ({version: '2.9.2'})
+                    json: async () => ({version: '2.9.3'})
                 });
                 const app = sentinelApp();
                 await app.loadAppVersion();
@@ -2943,7 +3209,7 @@ def test_dashboard_version_sorting_and_combined_filters() -> None:
                 };
             }""")
             assert result == {
-                "version": "2.9.2",
+                "version": "2.9.3",
                 "sorted": [1, 2, 3, 4, 6, 8, 5, 7],
                 "filtered": [6],
                 "suspended": [7],
@@ -2970,7 +3236,10 @@ def test_development_notification_without_recipients_does_not_create_preview(
     test_settings: Settings, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cfg = test_settings.model_copy(update={"ENVIRONMENT": "development", "SMTP_HOST": "smtp.local"})
-    site = MonitoredSite(id=1, name="Portal", root_url="https://ogs.it", static_language="en-US")
+    site = MonitoredSite(
+        id=1, name="Portal", root_url="https://ogs.it",
+        static_language="en-US", notification_list_id=1,
+    )
     scan = ScanExecution(id=1, site_id=1, overall_verdict="WARNING", status="COMPLETED")
     smtp = MagicMock()
     smtp_ssl = MagicMock()
@@ -2978,6 +3247,113 @@ def test_development_notification_without_recipients_does_not_create_preview(
     monkeypatch.setattr(email_notifier.smtplib, "SMTP_SSL", smtp_ssl)
     assert not asyncio.run(email_notifier.send_scan_alert_email(site, scan, [], [], cfg))
     assert scan.notification_preview_html is None
+    assert scan.notification_preview_text is None
+    site.notification_list_id = None
+    assert not asyncio.run(
+        email_notifier.send_scan_alert_email(site, scan, [], ["soc@ogs.it"], cfg)
+    )
+    assert scan.notification_preview_html is None
+    smtp.assert_not_called()
+    smtp_ssl.assert_not_called()
+
+
+def test_scan_notification_requires_an_existing_list_with_recipients(
+    db_session: Session,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    empty_list = DistributionList(name="Empty notification list", recipients=[])
+    db_session.add(empty_list)
+    db_session.commit()
+    site = MonitoredSite(
+        id=88,
+        name="No recipients",
+        root_url="https://no-recipients.ogs.it",
+        notification_list_id=empty_list.id,
+    )
+    scan = ScanExecution(
+        id=88, site_id=88, status="COMPLETED", overall_verdict="WARNING"
+    )
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(scanner_service, "send_scan_alert_email", send)
+
+    assert not asyncio.run(
+        scanner_service._notify_scan_if_needed(db_session, site, scan, [])
+    )
+    send.assert_not_awaited()
+
+    site.notification_list_id = 99999
+    assert not asyncio.run(
+        scanner_service._notify_scan_if_needed(db_session, site, scan, [])
+    )
+    assert "Lista di notifica 99999 inesistente" in caplog.text
+    send.assert_not_awaited()
+
+    site.notification_list_id = None
+    assert not asyncio.run(
+        scanner_service._notify_scan_if_needed(db_session, site, scan, [])
+    )
+    send.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("initial_verdict", "fail_during_crawl", "expected_status", "expected_preview"),
+    [
+        ("CLEAN", True, "FAILED", True),
+        ("WARNING", False, "CANCELLED", True),
+        ("CLEAN", False, "CANCELLED", False),
+    ],
+)
+def test_failed_and_cancelled_scans_follow_non_clean_notification_policy(
+    initial_verdict: str,
+    fail_during_crawl: bool,
+    expected_status: str,
+    expected_preview: bool,
+    db_session: Session,
+    test_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    site = MonitoredSite(
+        name="Terminal scan",
+        root_url="https://terminal-scan.ogs.it",
+        notification_list=DistributionList(name="Terminal", recipients=["soc@ogs.it"]),
+    )
+    db_session.add(site)
+    db_session.commit()
+    scan = scanner_service.create_scan_execution(db_session, site)
+    scan.overall_verdict = initial_verdict
+    if not fail_during_crawl:
+        scan.cancel_requested = True
+    db_session.commit()
+
+    monkeypatch.setattr(
+        scanner_service,
+        "SessionLocal",
+        sessionmaker(bind=db_session.get_bind()),
+    )
+    monkeypatch.setattr(
+        scanner_service,
+        "get_settings",
+        lambda: test_settings.model_copy(update={"ENVIRONMENT": "development"}),
+    )
+    if fail_during_crawl:
+        monkeypatch.setattr(
+            scanner_service,
+            "crawl_site",
+            AsyncMock(side_effect=RuntimeError("crawl failure")),
+        )
+    smtp = MagicMock()
+    smtp_ssl = MagicMock()
+    monkeypatch.setattr(email_notifier.smtplib, "SMTP", smtp)
+    monkeypatch.setattr(email_notifier.smtplib, "SMTP_SSL", smtp_ssl)
+
+    asyncio.run(scanner_service.execute_scan_background(scan.id))
+    db_session.expire_all()
+    saved_scan = db_session.get(ScanExecution, scan.id)
+    assert saved_scan is not None
+    assert saved_scan.status == expected_status
+    assert (saved_scan.notification_preview_html is not None) is expected_preview
+    assert (saved_scan.notification_preview_text is not None) is expected_preview
     smtp.assert_not_called()
     smtp_ssl.assert_not_called()
 
@@ -3030,6 +3406,7 @@ def test_development_preview_persisted_atomically_and_exposed_by_api(
     completed = db_session.get(ScanExecution, scan_id)
     assert completed is not None and completed.status == "COMPLETED" and completed.overall_verdict == overall
     assert (completed.notification_preview_html is not None) is (overall != "CLEAN")
+    assert (completed.notification_preview_text is not None) is (overall != "CLEAN")
     smtp.assert_not_called()
     smtp_ssl.assert_not_called()
 
@@ -3049,6 +3426,7 @@ def test_development_preview_persisted_atomically_and_exposed_by_api(
         assert overall in preview["subject"] and "Preview portal" in preview["subject"]
         assert "https://preview.ogs.it/page" in preview["html_body"]
         assert f"site_id={site_id}&amp;scan_id={scan_id}" in preview["html_body"]
+        assert preview["text_body"] == completed.notification_preview_text
         preview_html = BeautifulSoup(preview["html_body"], "html.parser")
         assert preview_html.select_one('table[data-section="scan-summary"] tbody')
         assert len(preview_html.select('table[data-section="discrepant-pages"] tbody tr')) == 1

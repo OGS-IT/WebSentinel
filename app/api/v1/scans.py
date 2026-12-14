@@ -147,6 +147,14 @@ def get_scan_detail(
         compared_lang = (
             matched_baseline.language if matched_baseline is not None else site_static_lang
         )
+        has_baseline_snapshot = any(
+            (
+                item.baseline_screenshot_path,
+                item.baseline_raw_html_path,
+                item.baseline_normalized_text_path,
+                item.baseline_content_hash,
+            )
+        )
 
         enriched_results.append(
             ScanPageResultResponse(
@@ -173,9 +181,16 @@ def get_scan_detail(
                 normalized_text_path=item.normalized_text_path,
                 screenshot_path=item.screenshot_path,
                 diff_patch_path=item.diff_patch_path,
-                has_baseline=matched_baseline is not None,
-                baseline_updated_at=matched_baseline.updated_at if matched_baseline else None,
-                baseline_approved_by=matched_baseline.approved_by if matched_baseline else None,
+                baseline_screenshot_path=item.baseline_screenshot_path,
+                baseline_raw_html_path=item.baseline_raw_html_path,
+                baseline_normalized_text_path=item.baseline_normalized_text_path,
+                baseline_content_hash=item.baseline_content_hash
+                or (matched_baseline.content_hash if matched_baseline else None),
+                has_baseline=has_baseline_snapshot or matched_baseline is not None,
+                baseline_updated_at=item.baseline_updated_at
+                or (matched_baseline.updated_at if matched_baseline else None),
+                baseline_approved_by=item.baseline_approved_by
+                or (matched_baseline.approved_by if matched_baseline else None),
                 created_at=item.created_at,
             )
         )
@@ -224,6 +239,7 @@ def get_notification_preview(
         subject=scan.notification_preview_subject or "",
         recipients=list(scan.notification_preview_recipients or []),
         html_body=scan.notification_preview_html,
+        text_body=scan.notification_preview_text or "",
     )
 
 
@@ -351,7 +367,7 @@ def get_page_artifact(
     db: Session = Depends(get_db),
     _: AuthenticatedUser = Depends(get_current_user),
 ) -> Response:
-    """Serve screenshot, diff.patch, raw.html, or normalized.txt after RBAC/auth verification."""
+    """Serve current artifacts or the comparison baseline snapshot for authenticated users."""
     page_result = db.execute(
         select(ScanPageResult).where(ScanPageResult.id == page_result_id)
     ).scalar_one_or_none()
@@ -369,45 +385,52 @@ def get_page_artifact(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Diff artifact is only available for source=current.",
             )
-        scan = db.execute(
-            select(ScanExecution).where(ScanExecution.id == page_result.scan_id)
-        ).scalar_one()
-        site = db.execute(
-            select(MonitoredSite).where(MonitoredSite.id == scan.site_id)
-        ).scalar_one()
-        site_static_lang = (
-            str(site.static_language or DEFAULT_STATIC_LANGUAGE).strip()
-            or DEFAULT_STATIC_LANGUAGE
-        )
-
-        baseline = db.execute(
-            select(PageBaseline).where(
-                PageBaseline.site_id == scan.site_id,
-                PageBaseline.page_url == page_result.page_url,
-                PageBaseline.language == site_static_lang,
+        snapshot_paths = {
+            "screenshot": page_result.baseline_screenshot_path,
+            "raw_html": page_result.baseline_raw_html_path,
+            "normalized_text": page_result.baseline_normalized_text_path,
+        }
+        target_path_str = snapshot_paths[artifact_type]
+        if target_path_str is None:
+            scan = db.execute(
+                select(ScanExecution).where(ScanExecution.id == page_result.scan_id)
+            ).scalar_one()
+            site = db.execute(
+                select(MonitoredSite).where(MonitoredSite.id == scan.site_id)
+            ).scalar_one()
+            site_static_lang = (
+                str(scan.static_language or site.static_language or DEFAULT_STATIC_LANGUAGE).strip()
+                or DEFAULT_STATIC_LANGUAGE
             )
-        ).scalar_one_or_none()
 
-        if baseline is None and page_result.language != site_static_lang:
             baseline = db.execute(
                 select(PageBaseline).where(
                     PageBaseline.site_id == scan.site_id,
                     PageBaseline.page_url == page_result.page_url,
-                    PageBaseline.language == page_result.language,
+                    PageBaseline.language == site_static_lang,
                 )
             ).scalar_one_or_none()
 
-        if baseline is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="No static baseline stored yet for this page.",
-            )
-        baseline_paths = {
-            "screenshot": baseline.screenshot_path,
-            "raw_html": baseline.raw_html_path,
-            "normalized_text": baseline.normalized_text_path,
-        }
-        target_path_str = baseline_paths[artifact_type]
+            if baseline is None and page_result.language != site_static_lang:
+                baseline = db.execute(
+                    select(PageBaseline).where(
+                        PageBaseline.site_id == scan.site_id,
+                        PageBaseline.page_url == page_result.page_url,
+                        PageBaseline.language == page_result.language,
+                    )
+                ).scalar_one_or_none()
+
+            if baseline is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="No static baseline stored yet for this page.",
+                )
+            baseline_paths = {
+                "screenshot": baseline.screenshot_path,
+                "raw_html": baseline.raw_html_path,
+                "normalized_text": baseline.normalized_text_path,
+            }
+            target_path_str = baseline_paths[artifact_type]
     else:
         current_paths = {
             "screenshot": page_result.screenshot_path,

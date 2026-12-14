@@ -1,8 +1,15 @@
-# OGS Web Integrity Sentinel (v2.9.2)
+# OGS Web Integrity Sentinel (v2.9.3)
 
 Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale multi-lingua e verifica semantica contestuale tramite LLM per i portali web e le piattaforme operative dell'**OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)**.
 
 ---
+
+## Novità della Versione 2.9.3 (Schema DB v15)
+
+- Le notifiche sono previste solo per esiti diversi da `CLEAN`, con lista di distribuzione esistente e almeno un destinatario non vuoto. `FAILED` viene notificato come `ALERT`; `CANCELLED` viene notificato solo se aveva già un esito non-CLEAN. Le scansioni `CLEAN`, le liste assenti e le liste senza destinatari non generano messaggi.
+- In `development` non viene contattato SMTP: viene salvata la preview HTML e testuale prodotta dallo stesso builder e dallo stesso filtro pagine usati per l'invio in staging/produzione. La preview è disponibile via API solo quando i relativi criteri di notifica sono soddisfatti.
+- Ogni `scan_page_results` conserva i path, hash, data e autore della baseline usata nel confronto. `source=baseline` sugli endpoint artefatti usa questi snapshot, anche dopo una promozione successiva; i record precedenti senza snapshot ripiegano sulla baseline corrente.
+- La migrazione incrementale `v14 → v15` aggiunge colonne nullable per snapshot e preview testuale; il downgrade `v15 → v14` le rimuove. Lo schema v15 è compatibile con le migrazioni SQLite, MySQL 8+ e MariaDB 13+.
 
 ## Novità della Versione 2.9.2 (Schema DB v14)
 

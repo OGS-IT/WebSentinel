@@ -22,6 +22,19 @@ def filter_discrepant_page_results(page_results: list[ScanPageResult]) -> list[S
     ]
 
 
+def should_send_scan_notification(
+    site: MonitoredSite,
+    scan: ScanExecution,
+    recipients: list[str],
+) -> bool:
+    """Return whether a non-CLEAN scan has a configured, non-empty recipient list."""
+    return (
+        scan.overall_verdict != "CLEAN"
+        and site.notification_list_id is not None
+        and any(recipient.strip() for recipient in recipients)
+    )
+
+
 def _normalize_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
@@ -226,7 +239,7 @@ async def send_scan_alert_email(
     settings: Settings | None = None,
 ) -> bool:
     cfg = settings or get_settings()
-    if not recipients or scan.overall_verdict == "CLEAN":
+    if not should_send_scan_notification(site, scan, recipients):
         return False
     try:
         subject, text_body, html_body = build_scan_notification_email(
@@ -236,6 +249,7 @@ async def send_scan_alert_email(
             scan.notification_preview_subject = subject
             scan.notification_preview_recipients = list(recipients)
             scan.notification_preview_html = html_body
+            scan.notification_preview_text = text_body
             logger.info(
                 "Modalità development attiva: generata anteprima HTML notifica per scansione %s senza invio SMTP.",
                 scan.id,

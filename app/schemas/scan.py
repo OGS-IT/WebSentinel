@@ -33,9 +33,13 @@ class ScanPageResultResponse(BaseModel):
     normalized_text_path: str
     screenshot_path: str
     diff_patch_path: str | None = None
+    baseline_screenshot_path: str | None = None
+    baseline_raw_html_path: str | None = None
+    baseline_normalized_text_path: str | None = None
+    baseline_content_hash: str | None = None
+    baseline_approved_by: str | None = None
     has_baseline: bool = False
     baseline_updated_at: datetime | None = None
-    baseline_approved_by: str | None = None
     created_at: datetime
 
 
@@ -93,6 +97,7 @@ class ScanNotificationPreviewResponse(BaseModel):
     subject: str
     recipients: list[str]
     html_body: str
+    text_body: str = ""
 
 
 class BaselineApproveResponse(BaseModel):
