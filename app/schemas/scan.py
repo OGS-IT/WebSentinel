@@ -50,6 +50,10 @@ class ScanSummaryResponse(BaseModel):
     status: str
     overall_verdict: str
     languages_used: list[str]
+    site_static_language: str | None = None
+    random_languages_count: int | None = None
+    simulated_agents_count: int | None = None
+    simulated_referers_count: int | None = None
     simulated_agents: list[dict[str, str]] | None = None
     simulated_referers: list[dict[str, str]] | None = None
     pages_scanned: int
@@ -76,7 +80,6 @@ class ScanDetailResponse(ScanSummaryResponse):
 
     site_name: str
     site_root_url: str
-    site_static_language: str
     page_results: list[ScanPageResultResponse]
 
 

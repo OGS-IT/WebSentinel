@@ -1,4 +1,4 @@
-"""User-agent catalog and per-scan sampling."""
+"""User-agent catalog and per-page sampling."""
 
 import random
 

@@ -38,6 +38,7 @@ from app.core.migrations import (
     _upgrade_v6_to_v7,
     _upgrade_v7_to_v8,
     _upgrade_v8_to_v9,
+    _upgrade_v13_to_v14,
     downgrade_migrations,
     get_current_schema_version,
     run_migrations,
@@ -55,6 +56,7 @@ from app.services import crawler, detector, email_notifier, scanner_service
 from app.services.crawler import (
     CrawledPageArtifact,
     normalize_html_content,
+    select_combination_for_page,
     select_scan_languages,
 )
 from app.services.detector import HeuristicEvaluation, evaluate_page_against_baseline
@@ -257,15 +259,15 @@ def test_locales_catalog_completeness_and_helpers() -> None:
     assert is_supported_locale("") is False
 
 
-def test_schema_migrations_v1_to_v13_and_downgrade(tmp_path: Path) -> None:
-    assert TARGET_SCHEMA_VERSION == 13
+def test_schema_migrations_v1_to_v14_and_downgrade(tmp_path: Path) -> None:
+    assert TARGET_SCHEMA_VERSION == 14
 
     # 1. Fresh empty database creates and stamps the latest schema.
     fresh_db_url = f"sqlite:///{(tmp_path / 'fresh.db').as_posix()}"
     fresh_engine = build_engine(fresh_db_url)
     final_ver = run_migrations(fresh_engine)
     assert final_ver == TARGET_SCHEMA_VERSION
-    assert get_current_schema_version(fresh_engine) == 13
+    assert get_current_schema_version(fresh_engine) == 14
     with fresh_engine.connect() as conn:
         cols = {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
         assert "context_description" in cols
@@ -278,6 +280,12 @@ def test_schema_migrations_v1_to_v13_and_downgrade(tmp_path: Path) -> None:
         scan_cols = {c["name"] for c in inspect(conn).get_columns("scan_executions")}
         assert "cancel_requested" in scan_cols
         assert {"notification_preview_subject", "notification_preview_recipients", "notification_preview_html"} <= scan_cols
+        assert {
+            "static_language",
+            "random_languages_count",
+            "simulated_agents_count",
+            "simulated_referers_count",
+        } <= scan_cols
         assert "baseline_promoted" in {c["name"] for c in inspect(conn).get_columns("scan_page_results")}
     with Session(fresh_engine) as session:
         dl = DistributionList(name="SOC", recipients=["soc@ogs.it"])
@@ -345,9 +353,9 @@ def test_schema_migrations_v1_to_v13_and_downgrade(tmp_path: Path) -> None:
         )
 
     assert run_migrations(v1_engine, target_version=5) == 5
-    assert run_migrations(v1_engine) == 13
-    assert get_current_schema_version(v1_engine) == 13
-    assert run_migrations(v1_engine) == 13
+    assert run_migrations(v1_engine) == 14
+    assert get_current_schema_version(v1_engine) == 14
+    assert run_migrations(v1_engine) == 14
     with v1_engine.begin() as conn:
         _upgrade_v6_to_v7(conn, inspect(conn))
         _upgrade_v7_to_v8(conn, inspect(conn))
@@ -393,7 +401,7 @@ def test_schema_migrations_v1_to_v13_and_downgrade(tmp_path: Path) -> None:
         }
         assert "distribution_lists" in inspect(conn).get_table_names()
         assert conn.execute(text("SELECT status FROM scan_executions WHERE id = 1")).scalar_one() == "COMPLETED"
-    assert run_migrations(v1_engine) == 13
+    assert run_migrations(v1_engine) == 14
 
     # Downgrade v7 -> v6 removes notification configuration without losing site data.
     assert downgrade_migrations(v1_engine, target_version=6) == 6
@@ -402,7 +410,7 @@ def test_schema_migrations_v1_to_v13_and_downgrade(tmp_path: Path) -> None:
         assert "distribution_lists" not in inspect(conn).get_table_names()
         assert "fixed_pages" in {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
         assert conn.execute(text("SELECT seq FROM sqlite_sequence WHERE name = 'monitored_sites'")).scalar_one() == 90
-    assert run_migrations(v1_engine) == 13
+    assert run_migrations(v1_engine) == 14
 
     # Downgrade v7 -> v5 preserves the cancellation flag and site data.
     assert downgrade_migrations(v1_engine, target_version=5) == 5
@@ -414,7 +422,7 @@ def test_schema_migrations_v1_to_v13_and_downgrade(tmp_path: Path) -> None:
             c["name"] for c in inspect(conn).get_columns("scan_executions")
         }
         assert conn.execute(text("SELECT name FROM monitored_sites WHERE id = 1")).scalar_one() == "OGS v1 Portal"
-    assert run_migrations(v1_engine) == 13
+    assert run_migrations(v1_engine) == 14
 
     # Roll back through v4 and then all the way to v1.
     assert downgrade_migrations(v1_engine, target_version=4) == 4
@@ -424,7 +432,7 @@ def test_schema_migrations_v1_to_v13_and_downgrade(tmp_path: Path) -> None:
             c["name"] for c in inspect(conn).get_columns("scan_executions")
         }
 
-    assert run_migrations(v1_engine) == 13
+    assert run_migrations(v1_engine) == 14
     assert downgrade_migrations(v1_engine, target_version=1) == 1
     assert downgrade_migrations(v1_engine, target_version=1) == 1
     assert get_current_schema_version(v1_engine) == 1
@@ -447,9 +455,81 @@ def test_schema_migrations_v1_to_v13_and_downgrade(tmp_path: Path) -> None:
     v1_engine.dispose()
 
 
+def test_scan_simulation_migration_v13_to_v14_and_downgrade(tmp_path: Path) -> None:
+    engine = build_engine(f"sqlite:///{(tmp_path / 'scan-simulation-v14.db').as_posix()}")
+    assert run_migrations(engine, target_version=13) == 13
+    with Session(engine) as session:
+        site = MonitoredSite(
+            name="Legacy scan",
+            root_url="https://legacy-scan.test",
+            static_language="it-IT",
+            random_languages_count=3,
+            simulated_agents_count=4,
+            simulated_referers_count=5,
+        )
+        scan = ScanExecution(
+            site=site,
+            status="COMPLETED",
+            languages_used=["it-IT", "en-US"],
+            simulated_agents=[
+                {"id": "agent-1", "user_agent": "Agent 1"},
+                {"id": "agent-2", "user_agent": "Agent 2"},
+            ],
+            simulated_referers=[],
+            static_language=None,
+            random_languages_count=None,
+            simulated_agents_count=None,
+            simulated_referers_count=None,
+        )
+        session.add(scan)
+        session.commit()
+
+    with engine.begin() as conn:
+        for column in (
+            "simulated_referers_count",
+            "simulated_agents_count",
+            "random_languages_count",
+            "static_language",
+        ):
+            conn.execute(text(f"ALTER TABLE scan_executions DROP COLUMN {column}"))
+
+    assert run_migrations(engine) == 14
+    with engine.connect() as conn:
+        values = conn.execute(
+            text(
+                "SELECT static_language, random_languages_count, "
+                "simulated_agents_count, simulated_referers_count "
+                "FROM scan_executions"
+            )
+        ).one()
+        assert tuple(values) == ("it-IT", 1, 2, 0)
+    with engine.begin() as conn:
+        _upgrade_v13_to_v14(conn, inspect(conn))
+    with engine.connect() as conn:
+        values = conn.execute(
+            text(
+                "SELECT static_language, random_languages_count, "
+                "simulated_agents_count, simulated_referers_count "
+                "FROM scan_executions"
+            )
+        ).one()
+        assert tuple(values) == ("it-IT", 1, 2, 0)
+    assert run_migrations(engine) == 14
+    assert downgrade_migrations(engine, target_version=13) == 13
+    with engine.connect() as conn:
+        columns = {column["name"] for column in inspect(conn).get_columns("scan_executions")}
+        assert not {
+            "static_language",
+            "random_languages_count",
+            "simulated_agents_count",
+            "simulated_referers_count",
+        } & columns
+    engine.dispose()
+
+
 def test_cron_migration_backfill_and_rollback(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     engine = build_engine(f"sqlite:///{(tmp_path / 'cron.db').as_posix()}")
-    assert run_migrations(engine) == 13
+    assert run_migrations(engine) == 14
     with Session(engine) as session:
         for interval in (15, 120, 60, 7, 1440, 0):
             session.add(MonitoredSite(
@@ -463,7 +543,7 @@ def test_cron_migration_backfill_and_rollback(tmp_path: Path, caplog: pytest.Log
     with engine.connect() as conn:
         assert not fields & {column["name"] for column in inspect(conn).get_columns("monitored_sites")}
         assert conn.execute(text("SELECT COUNT(*) FROM monitored_sites")).scalar_one() == 6
-    assert run_migrations(engine) == 13
+    assert run_migrations(engine) == 14
     with engine.begin() as conn:
         rows = conn.execute(text(
             "SELECT scan_interval_minutes, cron_minute, cron_hour, cron_day, cron_month, cron_day_of_week "
@@ -483,7 +563,7 @@ def test_cron_migration_backfill_and_rollback(tmp_path: Path, caplog: pytest.Log
             "SELECT cron_hour FROM monitored_sites WHERE scan_interval_minutes = 120"
         )).scalar_one() == "*"
     assert "non rappresentabile" in caplog.text
-    assert run_migrations(engine) == 13
+    assert run_migrations(engine) == 14
     assert downgrade_migrations(engine, target_version=8) == 8
     with engine.connect() as conn:
         assert conn.execute(text("SELECT COUNT(*) FROM monitored_sites")).scalar_one() == 6
@@ -691,6 +771,23 @@ def test_crawl_captures_fixed_pages_for_each_language(monkeypatch: pytest.Monkey
     manager.__aexit__ = AsyncMock(return_value=False)
     monkeypatch.setattr(crawler, "async_playwright", lambda: manager)
     captured: list[tuple[str, str]] = []
+    selections = 0
+    real_select = crawler.select_combination_for_page
+
+    def select_for_page(
+        static_language: str,
+        random_languages_count: int,
+        simulated_agents_count: int,
+        simulated_referers_count: int,
+    ) -> tuple[list[str], list[dict[str, str]], list[dict[str, str]]]:
+        nonlocal selections
+        selections += 1
+        return real_select(
+            static_language,
+            random_languages_count,
+            simulated_agents_count,
+            simulated_referers_count,
+        )
 
     async def capture(**kwargs: object) -> CrawledPageArtifact:
         page_url = str(kwargs["page_url"])
@@ -708,20 +805,20 @@ def test_crawl_captures_fixed_pages_for_each_language(monkeypatch: pytest.Monkey
         )
 
     monkeypatch.setattr(crawler, "capture_page_for_language", capture)
+    monkeypatch.setattr(crawler, "select_combination_for_page", select_for_page)
     monkeypatch.setattr(crawler.asyncio, "sleep", AsyncMock())
     artifacts = asyncio.run(
         crawler.crawl_site(
-            1, 2, "https://portal.ogs.it", 0, 1, ["en-US", "it-IT"],
+            1, 2, "https://portal.ogs.it", 0, 1, "en-US", 1, 0, 0,
             fixed_pages=["/first", "/second"],
         )
     )
-    assert captured == [
-        ("https://portal.ogs.it/first", "en-US"),
-        ("https://portal.ogs.it/first", "it-IT"),
-        ("https://portal.ogs.it/second", "en-US"),
-        ("https://portal.ogs.it/second", "it-IT"),
-    ]
-    assert len(artifacts) == 4
+    assert selections == 2
+    assert len(captured) == len(artifacts) == 4
+    for page in ("/first", "/second"):
+        page_languages = [language for url, language in captured if url.endswith(page)]
+        assert page_languages[0] == "en-US"
+        assert len(page_languages) == len(set(page_languages)) == 2
     browser.close.assert_awaited_once()
 
 
@@ -736,6 +833,23 @@ def test_simulation_catalogs_and_sampling() -> None:
     for selector in (select_agents, select_referers):
         assert selector(0) == []
         assert len({item["id"] for item in selector(20)}) == 20
+
+
+def test_select_combination_for_page_respects_counts_and_uniqueness() -> None:
+    languages, agents, referers = select_combination_for_page("it-IT", 3, 2, 4)
+    assert len(languages) == 4 and languages[0] == "it-IT"
+    assert len(set(languages)) == 4
+    assert len(agents) == 2 and len({agent["id"] for agent in agents}) == 2
+    assert len(referers) == 4 and len({referer["id"] for referer in referers}) == 4
+
+    languages, agents, referers = select_combination_for_page("it-IT", 0, 0, 0)
+    assert languages == ["it-IT"]
+    assert agents == [] and referers == []
+
+    languages, agents, referers = select_combination_for_page("it-IT", 10_000, 10_000, 10_000)
+    assert len(languages) == len(SUPPORTED_LOCALE_CODES)
+    assert len(agents) == len(DEFAULT_AGENTS)
+    assert len(referers) == len(REFERERS)
 
 
 def test_simulation_site_crud_and_scan_snapshot(client: TestClient, db_session: Session) -> None:
@@ -753,9 +867,14 @@ def test_simulation_site_crud_and_scan_snapshot(client: TestClient, db_session: 
     site = db_session.get(MonitoredSite, site_id)
     assert site is not None
     scan = scanner_service.create_scan_execution(db_session, site)
-    assert len(scan.simulated_agents) == 2 and scan.simulated_referers == []
-    assert client.get(f"/api/v1/sites/{site_id}/scans").json()["items"][0]["simulated_agents"] == scan.simulated_agents
-    assert client.get(f"/api/v1/scans/{scan.id}").json()["simulated_referers"] == []
+    assert scan.simulated_agents is None and scan.simulated_referers is None
+    assert scan.languages_used == []
+    assert (scan.simulated_agents_count, scan.simulated_referers_count) == (2, 0)
+    summary = client.get(f"/api/v1/sites/{site_id}/scans").json()["items"][0]
+    detail = client.get(f"/api/v1/scans/{scan.id}").json()
+    assert (summary["simulated_agents_count"], summary["simulated_referers_count"]) == (2, 0)
+    assert detail["simulated_referers"] is None
+    assert detail["site_static_language"] == "en-US"
 
 
 def test_crawl_all_simulation_combinations(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -769,6 +888,14 @@ def test_crawl_all_simulation_combinations(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(crawler, "async_playwright", lambda: manager)
     monkeypatch.setattr(crawler.asyncio, "sleep", AsyncMock())
     calls = []
+    real_select = crawler.select_combination_for_page
+    agents = DEFAULT_AGENTS[:2]
+    referers = REFERERS[:2]
+    selections = iter([
+        (["en-US", "it-IT"], [agents[0]], [referers[0]]),
+        (["en-US", "fr-FR"], [agents[1]], [referers[1]]),
+    ])
+    selection_counts: list[tuple[int, int, int]] = []
 
     async def capture(**kwargs: object) -> CrawledPageArtifact:
         calls.append((kwargs["page_url"], kwargs["language"], kwargs["simulated_agent"], kwargs["simulated_referer"]))
@@ -777,18 +904,48 @@ def test_crawl_all_simulation_combinations(monkeypatch: pytest.MonkeyPatch) -> N
             normalized_text="", external_links=[])
 
     monkeypatch.setattr(crawler, "capture_page_for_language", capture)
-    agents = select_agents(2)
-    referers = select_referers(2)
+    def select_page(
+        static_language: str,
+        random_languages_count: int,
+        simulated_agents_count: int,
+        simulated_referers_count: int,
+    ) -> tuple[list[str], list[dict[str, str]], list[dict[str, str]]]:
+        _ = static_language
+        selection_counts.append((
+            random_languages_count,
+            simulated_agents_count,
+            simulated_referers_count,
+        ))
+        return next(selections)
+
+    monkeypatch.setattr(crawler, "select_combination_for_page", select_page)
     pages = ["https://portal.test/one", "https://portal.test/two"]
-    result = asyncio.run(crawler.crawl_site(1, 1, "https://portal.test", 0, 0, ["en-US", "it-IT"],
-        fixed_pages=pages, agents=agents, referers=referers))
-    expected = set(product(pages, ["en-US", "it-IT"], [a["user_agent"] for a in agents], [r["referer"] for r in referers]))
-    assert len(result) == 16 and set(calls) == expected
+    result = asyncio.run(crawler.crawl_site(
+        1, 1, "https://portal.test", 0, 0, "en-US", 1, 1, 1, fixed_pages=pages
+    ))
+    expected = {
+        (pages[0], lang, agents[0]["user_agent"], referers[0]["referer"])
+        for lang in ("en-US", "it-IT")
+    } | {
+        (pages[1], lang, agents[1]["user_agent"], referers[1]["referer"])
+        for lang in ("en-US", "fr-FR")
+    }
+    assert len(result) == 4 and set(calls) == expected
+    assert selection_counts == [(1, 1, 1), (1, 1, 1)]
     calls.clear()
-    result = asyncio.run(crawler.crawl_site(1, 2, "https://portal.test", 0, 0, ["en-US"],
-        fixed_pages=pages, agents=[], referers=[]))
+    monkeypatch.setattr(crawler, "select_combination_for_page", real_select)
+    result = asyncio.run(crawler.crawl_site(
+        1, 2, "https://portal.test", 0, 0, "en-US", 0, 0, 0, fixed_pages=pages
+    ))
     assert len(result) == 2
     assert set(calls) == {(page, "en-US", crawler.DEFAULT_USER_AGENT, "") for page in pages}
+    calls.clear()
+    result = asyncio.run(crawler.crawl_site(
+        1, 3, "https://portal.test", 0, 0, "en-US", 0, 2, 2,
+        should_stop=lambda: bool(calls),
+        fixed_pages=pages,
+    ))
+    assert len(result) == len(calls) == 1
 
 
 def test_capture_uses_agent_referer_and_unique_artifacts(tmp_path: Path) -> None:
@@ -822,8 +979,8 @@ def test_simulation_end_to_end_shared_baseline(
     db_session.commit()
     agents = DEFAULT_AGENTS[:2]
     referers = REFERERS[:2]
-    monkeypatch.setattr(scanner_service, "select_agents", lambda _: agents)
-    monkeypatch.setattr(scanner_service, "select_referers", lambda _: referers)
+    monkeypatch.setattr(crawler, "select_agents", lambda _: agents)
+    monkeypatch.setattr(crawler, "select_referers", lambda _: referers)
     scan = scanner_service.create_scan_execution(db_session, site)
     scan_id = scan.id
     browser = MagicMock()
@@ -863,7 +1020,7 @@ def test_simulation_end_to_end_shared_baseline(
 
 def test_simulation_migration_upgrade_and_downgrade(tmp_path: Path) -> None:
     engine = build_engine(f"sqlite:///{(tmp_path / 'simulation.db').as_posix()}")
-    assert run_migrations(engine) == 13
+    assert run_migrations(engine) == 14
     with Session(engine) as session:
         session.add(MonitoredSite(name="Keep", root_url="https://keep.test"))
         session.commit()
@@ -871,8 +1028,8 @@ def test_simulation_migration_upgrade_and_downgrade(tmp_path: Path) -> None:
     with engine.connect() as conn:
         assert "simulated_agents_count" not in {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
         assert conn.execute(text("SELECT name FROM monitored_sites")).scalar_one() == "Keep"
-    assert run_migrations(engine) == 13
-    assert run_migrations(engine) == 13
+    assert run_migrations(engine) == 14
+    assert run_migrations(engine) == 14
     with engine.connect() as conn:
         assert tuple(conn.execute(text("SELECT simulated_agents_count, simulated_referers_count FROM monitored_sites")).one()) == (1, 1)
         assert {"simulated_agents", "simulated_referers"} <= {c["name"] for c in inspect(conn).get_columns("scan_executions")}
@@ -899,7 +1056,7 @@ def test_baseline_promotion_migration_upgrade_and_downgrade(tmp_path: Path) -> N
         assert "baseline_promoted" not in {
             c["name"] for c in inspect(conn).get_columns("scan_page_results")
         }
-    assert run_migrations(engine) == 13
+    assert run_migrations(engine) == 14
     with engine.connect() as conn:
         column = next(
             c for c in inspect(conn).get_columns("scan_page_results")
@@ -913,13 +1070,13 @@ def test_baseline_promotion_migration_upgrade_and_downgrade(tmp_path: Path) -> N
         assert "baseline_promoted" not in {
             c["name"] for c in inspect(conn).get_columns("scan_page_results")
         }
-    assert run_migrations(engine) == 13
+    assert run_migrations(engine) == 14
     engine.dispose()
 
 
 def test_coherent_baseline_migration_upgrade_and_downgrade(tmp_path: Path) -> None:
     engine = build_engine(f"sqlite:///{(tmp_path / 'coherent.db').as_posix()}")
-    assert run_migrations(engine) == 13
+    assert run_migrations(engine) == 14
     with Session(engine) as session:
         session.add(MonitoredSite(name="Keep", root_url="https://keep.test", save_coherent_as_baseline=True))
         session.commit()
@@ -927,8 +1084,8 @@ def test_coherent_baseline_migration_upgrade_and_downgrade(tmp_path: Path) -> No
     with engine.connect() as conn:
         assert "save_coherent_as_baseline" not in {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
         assert conn.execute(text("SELECT name FROM monitored_sites")).scalar_one() == "Keep"
-    assert run_migrations(engine) == 13
-    assert run_migrations(engine) == 13
+    assert run_migrations(engine) == 14
+    assert run_migrations(engine) == 14
     with engine.connect() as conn:
         assert conn.execute(text("SELECT save_coherent_as_baseline FROM monitored_sites")).scalar_one() == 0
     engine.dispose()
@@ -1692,14 +1849,14 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
     test_settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Health check includes version 2.8.6
+    # Health check includes version 2.9.1
     health_resp = client.get("/health")
     assert health_resp.status_code == 200
-    assert health_resp.json()["version"] == "2.8.6"
+    assert health_resp.json()["version"] == "2.9.1"
 
     index_resp = client.get("/")
     assert index_resp.status_code == 200
-    assert "/static/app.js?v=2.8.6" in index_resp.text
+    assert "/static/app.js?v=2.9.1" in index_resp.text
 
     # GET /api/v1/sites/languages returns full catalog (must not collide with /{site_id})
     langs_resp = client.get("/api/v1/sites/languages")
@@ -1766,8 +1923,11 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
     assert scan_trigger.status_code == 202
     trigger_json = scan_trigger.json()
     scan_id = trigger_json["scan_id"]
-    assert trigger_json["languages_used"][0] == "it-IT"
-    assert len(trigger_json["languages_used"]) == 4
+    assert trigger_json["languages_used"] == []
+    assert trigger_json["static_language"] == "it-IT"
+    assert trigger_json["random_languages_count"] == 3
+    assert trigger_json["simulated_agents_count"] == 1
+    assert trigger_json["simulated_referers_count"] == 1
     duplicate_trigger = client.post(
         f"/api/v1/sites/{site_id}/scan",
         headers={"X-API-Key": test_settings.MASTER_API_KEY},
@@ -2327,8 +2487,10 @@ def test_background_scan_sends_only_completed_alerts(
     db_session.expire_all()
     completed = db_session.get(ScanExecution, scan_id)
     assert completed is not None and completed.status == "COMPLETED" and completed.overall_verdict == expected
-    assert crawl.await_args.kwargs["agents"] == completed.simulated_agents
-    assert crawl.await_args.kwargs["referers"] == completed.simulated_referers
+    assert crawl.await_args.kwargs["simulated_agents_count"] == completed.simulated_agents_count
+    assert crawl.await_args.kwargs["simulated_referers_count"] == completed.simulated_referers_count
+    assert crawl.await_args.kwargs["static_language"] == completed.static_language
+    assert crawl.await_args.kwargs["random_languages_count"] == completed.random_languages_count
     result = db_session.execute(select(ScanPageResult).where(ScanPageResult.scan_id == scan_id)).scalar_one()
     assert (result.simulated_agent, result.simulated_referer) == ("Test Agent", "https://www.google.com/")
     row = client.get(f"/api/v1/scans/{scan_id}").json()["page_results"][0]
@@ -2460,8 +2622,19 @@ def test_notification_preview_markup_and_site_field_order(client: TestClient) ->
         assert simulation_input is not None
         assert (simulation_input.get("min"), simulation_input.get("max"), simulation_input.get("step")) == ("0", "20", "1")
         assert "0 =" in simulation_input.parent.find("p").get_text()
-    assert "selezionati casualmente" in scan_tab.get_text()
-    assert soup.find(attrs={"x-text": "item.simulated_referers === null ? 'N/D' : (item.simulated_referers?.map(r => r.source).join(', ') || 'Diretto')"})
+    assert "selezionati casualmente per ogni pagina" in scan_tab.get_text()
+    assert soup.find("th", string="N. PARAMETRI CASUALI") is not None
+    assert soup.find(attrs={"x-text": "scanRandomLanguageCount(item)"}) is not None
+    assert soup.find(attrs={"x-text": "item.simulated_agents_count ?? 'N/D'"}) is not None
+    assert soup.find(attrs={"x-text": "item.simulated_referers_count ?? 'N/D'"}) is not None
+    assert soup.find(attrs={"x-text": "pageSimulationSummary(row)"}) is not None
+    assert soup.find(attrs={"x-text": "scanRandomLanguagesPreview(scanDetail)"}) is not None
+    create_site_button = soup.find("button", attrs={"@click": "openCreateSiteModal()"})
+    assert create_site_button is not None
+    assert create_site_button.get("@click") == "openCreateSiteModal()"
+    assert create_site_button.get(":disabled") == "!isAdmin"
+    assert "solo Admin può aggiungere siti" in create_site_button.get(":title")
+    assert "solo Admin può aggiungere siti" in create_site_button.get(":aria-label")
     agent = soup.find(attrs={"x-text": "'Agent: ' + (row.simulated_agent || 'N/D')"})
     assert agent is not None and {"break-words", "max-w-[260px]", "min-w-0"} <= set(agent["class"])
     assert agent.get(":title") == "row.simulated_agent || 'N/D'"
@@ -2571,7 +2744,7 @@ def test_dashboard_version_sorting_and_combined_filters() -> None:
                 window.fetch = async () => ({
                     status: 200, ok: true,
                     headers: {get: () => 'application/json'},
-                    json: async () => ({version: '2.8.6'})
+                    json: async () => ({version: '2.9.1'})
                 });
                 const app = sentinelApp();
                 await app.loadAppVersion();
@@ -2593,15 +2766,93 @@ def test_dashboard_version_sorting_and_combined_filters() -> None:
                 const filtered = app.filteredSites.map(site => site.id);
                 app.dashboardFilters = {status: 'SOSPESO', site: '', lastScan: 'all'};
                 const suspended = app.filteredSites.map(site => site.id);
+                app.scanDetail = {page_results: [
+                    {id: 90, page_url: 'https://portal.test/a', simulated_agent: 'Agent A', simulated_referer: ''},
+                    {id: 91, page_url: 'https://portal.test/a', simulated_agent: 'Agent B', simulated_referer: 'https://google.test/'},
+                    {id: 92, page_url: 'https://portal.test/a', simulated_agent: 'Agent A', simulated_referer: ''}
+                ]};
+                app.pageSimulationSummaries = app.buildPageSimulationSummaries(app.scanDetail.page_results);
+                const pageRow = app.scanDetail.page_results[0];
+                const pageSummary = app.pageSimulationSummary(pageRow);
+                const pageFirst = app.isFirstPageResult(pageRow);
+                const pageSecond = app.isFirstPageResult(app.scanDetail.page_results[1]);
+                const randomLanguageCount = app.scanRandomLanguageCount({
+                    languages_used: ['it-IT', 'en-US', 'fr-FR'], site_static_language: 'it-IT',
+                    pages_scanned: 3, status: 'COMPLETED'
+                });
+                const missingLanguageCount = app.scanRandomLanguageCount({
+                    languages_used: [], site_static_language: 'it-IT', pages_scanned: 0, status: 'CANCELLED'
+                });
+                const incompleteLanguageCount = app.scanRandomLanguageCount({
+                    languages_used: ['it-IT', 'en-US'], site_static_language: 'it-IT',
+                    page_results: [
+                        {language: 'it-IT'}, {language: 'en-US'}, {language: 'fr-FR'},
+                        {language: 'en-US'}
+                    ],
+                    languages_used: [], pages_scanned: 1, status: 'FAILED'
+                });
+                const runningPartialCount = app.scanRandomLanguageCount({
+                    site_static_language: 'it-IT',
+                    page_results: [{language: 'it-IT'}, {language: 'fr-FR'}, {language: 'fr-FR'}],
+                    languages_used: [], random_languages_count: 4, pages_scanned: 1, status: 'RUNNING'
+                });
+                const summaryFallbackCount = app.scanRandomLanguageCount({
+                    site_static_language: 'it-IT', languages_used: [], random_languages_count: 3
+                });
+                const unknownCount = app.scanRandomLanguageCount({
+                    site_static_language: 'it-IT', languages_used: []
+                });
+                const languagesPreview = app.scanRandomLanguagesPreview({
+                    site_static_language: 'it-IT',
+                    page_results: [
+                        {language: 'it-IT'}, {language: 'fr-FR'}, {language: 'en-US'},
+                        {language: 'fr-FR'}, {language: 'de-DE'}, {language: 'es-ES'},
+                        {language: 'ja-JP'}, {language: 'zh-CN'}
+                    ],
+                    languages_used: ['it-IT']
+                });
+                const noRandomPreview = app.scanRandomLanguagesPreview({
+                    site_static_language: 'it-IT', page_results: [{language: 'it-IT'}]
+                });
+
+                const modalCalls = [];
+                app.openSiteModal = async (site) => modalCalls.push(site);
+                app.user = {roles: ['Operator']};
+                const operatorState = {canManage: app.canManage, isAdmin: app.isAdmin};
+                await app.openCreateSiteModal();
+                operatorState.modalCalls = modalCalls.length;
+                app.user = {roles: ['Admin']};
+                const adminState = {canManage: app.canManage, isAdmin: app.isAdmin};
+                await app.openCreateSiteModal();
+                adminState.modalCalls = modalCalls.length;
                 app.resetDashboardFilters();
-                return {version: app.appVersion, sorted, filtered, suspended, cleared: app.dashboardFilters};
+                return {
+                    version: app.appVersion, sorted, filtered, suspended, cleared: app.dashboardFilters,
+                    pageSummary, pageFirst, pageSecond, randomLanguageCount,
+                    missingLanguageCount, incompleteLanguageCount, runningPartialCount,
+                    summaryFallbackCount, unknownCount, languagesPreview, noRandomPreview,
+                    operatorState, adminState
+                };
             }""")
             assert result == {
-                "version": "2.8.6",
+                "version": "2.9.1",
                 "sorted": [1, 2, 3, 4, 6, 8, 5, 7],
                 "filtered": [6],
                 "suspended": [7],
                 "cleared": {"status": "", "site": "", "lastScan": "all"},
+                "pageSummary": "Agent usati (2): Agent A | Agent B · Referer usati (2): Diretto | https://google.test/",
+                "pageFirst": True,
+                "pageSecond": False,
+                "randomLanguageCount": 2,
+                "missingLanguageCount": "N/D",
+                "incompleteLanguageCount": 2,
+                "runningPartialCount": 1,
+                "summaryFallbackCount": 3,
+                "unknownCount": "N/D",
+                "languagesPreview": "fr-FR, en-US, de-DE, es-ES, ja-JP +1 altre",
+                "noRandomPreview": "N/D",
+                "operatorState": {"canManage": True, "isAdmin": False, "modalCalls": 0},
+                "adminState": {"canManage": True, "isAdmin": True, "modalCalls": 1},
             }
         finally:
             browser.close()

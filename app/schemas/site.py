@@ -197,6 +197,10 @@ class ScanTriggerResponse(BaseModel):
     status: str
     triggered_by: str
     languages_used: list[str]
+    static_language: str
+    random_languages_count: int
+    simulated_agents_count: int
+    simulated_referers_count: int
     message: str
 
 

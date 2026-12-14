@@ -6,13 +6,11 @@ import logging
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.agents import select_agents
 from app.core.database import SessionLocal
 from app.core.config import get_settings
-from app.core.locales import DEFAULT_STATIC_LANGUAGE
-from app.core.referers import select_referers
+from app.core.locales import DEFAULT_STATIC_LANGUAGE, is_supported_locale
 from app.models.domain import DistributionList, MonitoredSite, ScanExecution, ScanPageResult, utcnow
-from app.services.crawler import crawl_site, select_scan_languages
+from app.services.crawler import crawl_site
 from app.services.detector import evaluate_page_against_baseline, save_static_baseline
 from app.services.email_notifier import send_scan_alert_email
 from app.services.llm_analyzer import analyze_with_qwen
@@ -41,18 +39,21 @@ def create_scan_execution(
     triggered_by: str = "manual",
 ) -> ScanExecution:
     """Create and persist a RUNNING ScanExecution record so callers immediately get scan_id."""
-    languages = select_scan_languages(
-        static_language=site.static_language,
-        random_languages_count=site.random_languages_count,
-    )
+    static_language = str(site.static_language or "").strip()
+    if not is_supported_locale(static_language):
+        static_language = DEFAULT_STATIC_LANGUAGE
     scan = ScanExecution(
         site_id=site.id,
         triggered_by=triggered_by,
         status="RUNNING",
         overall_verdict="CLEAN",
-        languages_used=languages,
-        simulated_agents=select_agents(site.simulated_agents_count),
-        simulated_referers=select_referers(site.simulated_referers_count),
+        languages_used=[],
+        static_language=static_language,
+        random_languages_count=site.random_languages_count,
+        simulated_agents_count=site.simulated_agents_count,
+        simulated_referers_count=site.simulated_referers_count,
+        simulated_agents=None,
+        simulated_referers=None,
         pages_scanned=0,
         started_at=utcnow(),
     )
@@ -174,15 +175,8 @@ async def execute_scan_background(scan_id: int) -> None:
             return
 
         reference_language = (
-            str(site.static_language or DEFAULT_STATIC_LANGUAGE).strip()
+            str(scan.static_language or site.static_language or DEFAULT_STATIC_LANGUAGE).strip()
             or DEFAULT_STATIC_LANGUAGE
-        )
-        languages = list(
-            scan.languages_used
-            or select_scan_languages(
-                static_language=reference_language,
-                random_languages_count=site.random_languages_count,
-            )
         )
         artifacts = await crawl_site(
             site_id=site.id,
@@ -190,11 +184,24 @@ async def execute_scan_background(scan_id: int) -> None:
             root_url=site.root_url,
             max_pages=site.max_pages,
             crawl_depth=site.crawl_depth,
-            languages=languages,
+            static_language=reference_language,
+            random_languages_count=(
+                scan.random_languages_count
+                if scan.random_languages_count is not None
+                else site.random_languages_count
+            ),
+            simulated_agents_count=(
+                scan.simulated_agents_count
+                if scan.simulated_agents_count is not None
+                else site.simulated_agents_count
+            ),
+            simulated_referers_count=(
+                scan.simulated_referers_count
+                if scan.simulated_referers_count is not None
+                else site.simulated_referers_count
+            ),
             should_stop=lambda: is_scan_cancellation_requested(db, scan.id),
             fixed_pages=list(site.fixed_pages or []),
-            agents=scan.simulated_agents,
-            referers=scan.simulated_referers,
         )
         if cancel_if_requested():
             return
@@ -259,6 +266,8 @@ async def execute_scan_background(scan_id: int) -> None:
                 created_at=utcnow(),
             )
             db.add(page_result)
+            if artifact.language not in scan.languages_used:
+                scan.languages_used.append(artifact.language)
             if (
                 site.save_coherent_as_baseline
                 and evaluation.should_invoke_llm

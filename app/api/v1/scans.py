@@ -79,7 +79,15 @@ def list_site_scans(
         total=total,
         items=[
             ScanSummaryResponse.model_validate(s).model_copy(
-                update={"has_notification_preview": bool(s.notification_preview_html and s.notification_preview_html.strip())}
+                update={
+                    "site_static_language": s.static_language or site.static_language,
+                    "random_languages_count": s.random_languages_count,
+                    "simulated_agents_count": s.simulated_agents_count,
+                    "simulated_referers_count": s.simulated_referers_count,
+                    "has_notification_preview": bool(
+                        s.notification_preview_html and s.notification_preview_html.strip()
+                    ),
+                }
             )
             for s in scans
         ],
@@ -106,7 +114,8 @@ def get_scan_detail(
         select(MonitoredSite).where(MonitoredSite.id == scan.site_id)
     ).scalar_one()
     site_static_lang = (
-        str(site.static_language or DEFAULT_STATIC_LANGUAGE).strip() or DEFAULT_STATIC_LANGUAGE
+        str(scan.static_language or site.static_language or DEFAULT_STATIC_LANGUAGE).strip()
+        or DEFAULT_STATIC_LANGUAGE
     )
 
     baselines = (
@@ -176,11 +185,14 @@ def get_scan_detail(
         site_id=scan.site_id,
         site_name=site.name,
         site_root_url=site.root_url,
-        site_static_language=site_static_lang,
         triggered_by=scan.triggered_by,
         status=scan.status,
         overall_verdict=scan.overall_verdict,
         languages_used=list(scan.languages_used or []),
+        site_static_language=site_static_lang,
+        random_languages_count=scan.random_languages_count,
+        simulated_agents_count=scan.simulated_agents_count,
+        simulated_referers_count=scan.simulated_referers_count,
         simulated_agents=scan.simulated_agents,
         simulated_referers=scan.simulated_referers,
         pages_scanned=scan.pages_scanned,

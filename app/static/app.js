@@ -1,5 +1,5 @@
 /**
- * OGS Web Integrity Sentinel (v2.8.6) - Alpine.js SPA Controller
+ * OGS Web Integrity Sentinel (v2.9.1) - Alpine.js SPA Controller
  * Consumes exclusively /api/v1/* endpoints.
  */
 function sentinelApp() {
@@ -45,6 +45,7 @@ function sentinelApp() {
     },
 
     scanDetail: null,
+    pageSimulationSummaries: new Map(),
     selectedPageResult: null,
     activeTextTab: "diff",
     artifactLines: [],
@@ -91,6 +92,11 @@ function sentinelApp() {
     get canManage() {
       if (!this.user || !Array.isArray(this.user.roles)) return false;
       return this.user.roles.includes("Admin") || this.user.roles.includes("Operator");
+    },
+
+    openCreateSiteModal() {
+      if (!this.isAdmin) return;
+      return this.openSiteModal(null);
     },
 
     get isSelectedSiteRunning() {
@@ -758,7 +764,8 @@ function sentinelApp() {
           method: "POST",
         });
         this.notify(
-          `Scansione #${res.scan_id} avviata (lingue: ${res.languages_used.join(", ")}).`,
+          `Scansione #${res.scan_id} avviata: ${res.random_languages_count} lingue randomiche, ` +
+            `${res.simulated_agents_count} agent e ${res.simulated_referers_count} referer per pagina.`,
           "success"
         );
         await this.openScanDetail(res.scan_id, site);
@@ -867,6 +874,7 @@ function sentinelApp() {
       try {
         const data = await this.apiFetch(`/api/v1/scans/${scanId}`);
         this.scanDetail = data;
+        this.pageSimulationSummaries = this.buildPageSimulationSummaries(data.page_results || []);
         if (!this.selectedSite) {
           this.selectedSite = {
             id: data.site_id,
@@ -950,6 +958,78 @@ function sentinelApp() {
         default:
           return "bg-slate-100 text-slate-600 border-slate-200";
       }
+    },
+
+    scanRandomLanguageCount(scan) {
+      const staticLanguage = scan?.site_static_language || scan?.static_language;
+      const pageResults = Array.isArray(scan?.page_results) ? scan.page_results : null;
+      const capturedLanguages = pageResults?.length
+        ? pageResults.map((result) => result.language)
+        : scan?.languages_used;
+      if (Array.isArray(capturedLanguages) && capturedLanguages.length > 0 && staticLanguage) {
+        return new Set(
+          capturedLanguages.filter((language) => language && language !== staticLanguage)
+        ).size;
+      }
+      const configuredCount = scan?.random_languages_count;
+      return configuredCount !== null && configuredCount !== undefined && configuredCount !== "" &&
+        Number.isInteger(Number(configuredCount)) && Number(configuredCount) >= 0
+        ? Number(configuredCount)
+        : "N/D";
+    },
+
+    scanRandomLanguagesPreview(scan, maxN = 5) {
+      const staticLanguage = scan?.site_static_language || scan?.static_language;
+      const pageResults = Array.isArray(scan?.page_results) ? scan.page_results : null;
+      const languages = pageResults?.length
+        ? pageResults.map((result) => result.language)
+        : scan?.languages_used;
+      if (!Array.isArray(languages) || !staticLanguage) return "N/D";
+
+      const randomLanguages = [...new Set(
+        languages.filter((language) => language && language !== staticLanguage)
+      )];
+      if (!randomLanguages.length) return "N/D";
+
+      const limit = Math.max(1, Math.floor(Number(maxN) || 5));
+      const preview = randomLanguages.slice(0, limit).join(", ");
+      const remaining = randomLanguages.length - limit;
+      return remaining > 0 ? `${preview} +${remaining} altre` : preview;
+    },
+
+    isFirstPageResult(row) {
+      return this.pageSimulationSummaries.get(row.page_url)?.firstResultId === row.id;
+    },
+
+    pageSimulationSummary(row) {
+      return this.pageSimulationSummaries.get(row.page_url)?.text ||
+        "Agent usati (N/D): N/D · Referer usati (N/D): N/D";
+    },
+
+    buildPageSimulationSummaries(pageResults) {
+      const groups = new Map();
+      for (const result of pageResults) {
+        let group = groups.get(result.page_url);
+        if (!group) {
+          group = { firstResultId: result.id, agents: new Set(), referers: new Set() };
+          groups.set(result.page_url, group);
+        }
+        if (typeof result.simulated_agent === "string" && result.simulated_agent.length > 0) {
+          group.agents.add(result.simulated_agent);
+        }
+        if (typeof result.simulated_referer === "string") {
+          group.referers.add(result.simulated_referer || "Diretto");
+        }
+      }
+
+      for (const group of groups.values()) {
+        const agents = [...group.agents];
+        const referers = [...group.referers];
+        group.text =
+          `Agent usati (${agents.length || "N/D"}): ${agents.join(" | ") || "N/D"} · ` +
+          `Referer usati (${referers.length || "N/D"}): ${referers.join(" | ") || "N/D"}`;
+      }
+      return groups;
     },
 
     diffLineClass(line) {

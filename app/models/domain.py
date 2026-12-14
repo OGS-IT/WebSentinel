@@ -200,6 +200,10 @@ class ScanExecution(Base):
     languages_used: Mapped[list[str]] = mapped_column(
         JSON, nullable=False, default=list
     )
+    static_language: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    random_languages_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    simulated_agents_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    simulated_referers_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     simulated_agents: Mapped[list[dict[str, str]] | None] = mapped_column(JSON, nullable=True)
     simulated_referers: Mapped[list[dict[str, str]] | None] = mapped_column(JSON, nullable=True)
     pages_scanned: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -226,7 +230,7 @@ class ScanExecution(Base):
 
 
 class ScanPageResult(Base):
-    """Per-page, per-language detection result within a ScanExecution."""
+    """Detection result for one page, language, agent, and referer capture."""
 
     __tablename__ = "scan_page_results"
     __table_args__ = MYSQL_TABLE_ARGS

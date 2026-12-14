@@ -315,6 +315,10 @@ def trigger_site_scan(
         status=scan.status,
         triggered_by=scan.triggered_by,
         languages_used=list(scan.languages_used or []),
+        static_language=scan.static_language or site.static_language,
+        random_languages_count=scan.random_languages_count or 0,
+        simulated_agents_count=scan.simulated_agents_count or 0,
+        simulated_referers_count=scan.simulated_referers_count or 0,
         message="Scansione avviata in background.",
     )
 

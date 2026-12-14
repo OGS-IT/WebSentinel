@@ -1,8 +1,23 @@
-# OGS Web Integrity Sentinel (v2.8.6)
+# OGS Web Integrity Sentinel (v2.9.1)
 
 Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale multi-lingua e verifica semantica contestuale tramite LLM per i portali web e le piattaforme operative dell'**OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)**.
 
 ---
+
+## Novità della Versione 2.9.1 (Schema DB v14)
+
+- Lo storico calcola `Lingua: N` dalle lingue randomiche effettivamente presenti nei risultati; se una scansione non ha ancora risultati, usa il conteggio configurato nello snapshot della scansione. La lingua statica resta esclusa e le scansioni senza dati né configurazione mostrano `N/D`.
+- Nel dettaglio, **Lingue random usate** mostra fino a cinque lingue uniche nell'ordine di comparsa, escludendo la lingua statica; eventuali ulteriori lingue sono indicate con `+M altre`.
+- Il pulsante **+ Aggiungi Sito** resta visibile ma disabilitato per Operator, con spiegazione accessibile; è attivo per Admin. La protezione è intenzionalmente solo UI in questa revisione: l'API di creazione sito mantiene la policy esistente e continua ad accettare Admin e Operator.
+- Nessuna modifica allo schema database v14.
+
+## Novità della Versione 2.9.0 (Schema DB v14)
+
+- Lingue randomiche, agent e referer vengono estratti nuovamente per ogni pagina; la lingua statica resta sempre inclusa. Una singola selezione di agent/referer è condivisa dalle varianti linguistiche della stessa pagina. Le selezioni sono distinte e limitate al conteggio configurato e alla dimensione dei cataloghi; con conteggio agent 0 si usa lo User-Agent Sentinel, con referer 0 la navigazione è diretta.
+- Ogni cattura continua a salvare lingua, agent e referer effettivi in `scan_page_results`. Il dettaglio mostra per ciascuna pagina il riepilogo delle varianti effettivamente usate e mantiene i valori sulla singola riga di cattura. `languages_used` registra l'unione delle lingue effettivamente acquisite; scansioni senza risultati o non completate mostrano `N/D` per il totale lingue.
+- Lo Storico Scansioni usa la colonna **N. PARAMETRI CASUALI** con `Lingua: N`, `Agent: N` e `Referer: N`. Il conteggio lingua esclude la lingua statica e deriva dalle lingue realmente registrate; agent e referer riflettono i conteggi configurati al momento dell'avvio.
+- La migrazione idempotente `v13 -> v14` aggiunge a `scan_executions` la lingua statica e i conteggi configurati, così il riepilogo resta coerente con la configurazione storica. I vecchi record vengono backfillati dai dati selezionati salvati e, dove assenti, dalla configurazione del sito disponibile al momento della migrazione. Il rollback `v14 -> v13` rimuove i quattro campi.
+- La selezione avviene durante l'elaborazione sequenziale di ogni pagina; la cancellazione cooperativa viene verificata prima di iniziare ciascuna cattura.
 
 ## Novità della Versione 2.8.6 (Schema DB v13)
 
