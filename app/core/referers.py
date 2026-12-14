@@ -1,4 +1,4 @@
-"""Referer catalog and per-scan sampling."""
+"""Referer catalog and per-page sampling."""
 
 import random
 
