@@ -183,7 +183,7 @@ def test_help_readme_is_available_to_authenticated_users(
 ) -> None:
     response = client.get("/api/v1/help/readme")
     assert response.status_code == 200
-    assert response.json()["content"].startswith("# OGS Web Integrity Sentinel (v2.9.3)")
+    assert response.json()["content"].startswith("# OGS Web Integrity Sentinel (v2.9.8)")
 
     _set_signed_session_cookie(
         client,
@@ -316,15 +316,15 @@ def test_locales_catalog_completeness_and_helpers() -> None:
     assert is_supported_locale("") is False
 
 
-def test_schema_migrations_v1_to_v15_and_downgrade(tmp_path: Path) -> None:
-    assert TARGET_SCHEMA_VERSION == 15
+def test_schema_migrations_v1_to_v16_and_downgrade(tmp_path: Path) -> None:
+    assert TARGET_SCHEMA_VERSION == 16
 
     # 1. Fresh empty database creates and stamps the latest schema.
     fresh_db_url = f"sqlite:///{(tmp_path / 'fresh.db').as_posix()}"
     fresh_engine = build_engine(fresh_db_url)
     final_ver = run_migrations(fresh_engine)
     assert final_ver == TARGET_SCHEMA_VERSION
-    assert get_current_schema_version(fresh_engine) == 15
+    assert get_current_schema_version(fresh_engine) == 16
     with fresh_engine.connect() as conn:
         cols = {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
         assert "context_description" in cols
@@ -332,6 +332,7 @@ def test_schema_migrations_v1_to_v15_and_downgrade(tmp_path: Path) -> None:
         assert "static_language" in cols
         assert "random_languages_count" in cols
         assert "fixed_pages" in cols
+        assert "never_monitor_pages" in cols
         assert "notification_list_id" in cols
         assert "distribution_lists" in inspect(conn).get_table_names()
         scan_cols = {c["name"] for c in inspect(conn).get_columns("scan_executions")}
@@ -419,9 +420,9 @@ def test_schema_migrations_v1_to_v15_and_downgrade(tmp_path: Path) -> None:
         )
 
     assert run_migrations(v1_engine, target_version=5) == 5
-    assert run_migrations(v1_engine) == 15
-    assert get_current_schema_version(v1_engine) == 15
-    assert run_migrations(v1_engine) == 15
+    assert run_migrations(v1_engine) == TARGET_SCHEMA_VERSION
+    assert get_current_schema_version(v1_engine) == 16
+    assert run_migrations(v1_engine) == 16
     with v1_engine.begin() as conn:
         _upgrade_v6_to_v7(conn, inspect(conn))
         _upgrade_v7_to_v8(conn, inspect(conn))
@@ -455,6 +456,9 @@ def test_schema_migrations_v1_to_v15_and_downgrade(tmp_path: Path) -> None:
         assert json.loads(conn.execute(
             text("SELECT fixed_pages FROM monitored_sites WHERE id = 1")
         ).scalar_one()) == []
+        assert json.loads(conn.execute(
+            text("SELECT never_monitor_pages FROM monitored_sites WHERE id = 1")
+        ).scalar_one()) == []
         assert conn.execute(
             text("SELECT cancel_requested FROM scan_executions WHERE id = 1")
         ).scalar_one() == 0
@@ -470,7 +474,7 @@ def test_schema_migrations_v1_to_v15_and_downgrade(tmp_path: Path) -> None:
         }
         assert "distribution_lists" in inspect(conn).get_table_names()
         assert conn.execute(text("SELECT status FROM scan_executions WHERE id = 1")).scalar_one() == "COMPLETED"
-    assert run_migrations(v1_engine) == 15
+    assert run_migrations(v1_engine) == 16
 
     # Downgrade v7 -> v6 removes notification configuration without losing site data.
     assert downgrade_migrations(v1_engine, target_version=6) == 6
@@ -479,7 +483,7 @@ def test_schema_migrations_v1_to_v15_and_downgrade(tmp_path: Path) -> None:
         assert "distribution_lists" not in inspect(conn).get_table_names()
         assert "fixed_pages" in {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
         assert conn.execute(text("SELECT seq FROM sqlite_sequence WHERE name = 'monitored_sites'")).scalar_one() == 90
-    assert run_migrations(v1_engine) == 15
+    assert run_migrations(v1_engine) == 16
 
     # Downgrade v7 -> v5 preserves the cancellation flag and site data.
     assert downgrade_migrations(v1_engine, target_version=5) == 5
@@ -491,7 +495,7 @@ def test_schema_migrations_v1_to_v15_and_downgrade(tmp_path: Path) -> None:
             c["name"] for c in inspect(conn).get_columns("scan_executions")
         }
         assert conn.execute(text("SELECT name FROM monitored_sites WHERE id = 1")).scalar_one() == "OGS v1 Portal"
-    assert run_migrations(v1_engine) == 15
+    assert run_migrations(v1_engine) == 16
 
     # Roll back through v4 and then all the way to v1.
     assert downgrade_migrations(v1_engine, target_version=4) == 4
@@ -501,7 +505,7 @@ def test_schema_migrations_v1_to_v15_and_downgrade(tmp_path: Path) -> None:
             c["name"] for c in inspect(conn).get_columns("scan_executions")
         }
 
-    assert run_migrations(v1_engine) == 15
+    assert run_migrations(v1_engine) == 16
     assert downgrade_migrations(v1_engine, target_version=1) == 1
     assert downgrade_migrations(v1_engine, target_version=1) == 1
     assert get_current_schema_version(v1_engine) == 1
@@ -528,7 +532,7 @@ def test_schema_migration_v14_to_v15_snapshot_columns_and_downgrade(
     tmp_path: Path,
 ) -> None:
     engine = build_engine(f"sqlite:///{(tmp_path / 'snapshot-v15.db').as_posix()}")
-    assert run_migrations(engine) == 15
+    assert run_migrations(engine) == TARGET_SCHEMA_VERSION
 
     snapshot_columns = {
         "baseline_screenshot_path",
@@ -552,8 +556,8 @@ def test_schema_migration_v14_to_v15_snapshot_columns_and_downgrade(
         assert not snapshot_columns & page_columns
         assert "notification_preview_text" not in scan_columns
 
-    assert run_migrations(engine) == 15
-    assert run_migrations(engine) == 15
+    assert run_migrations(engine) == TARGET_SCHEMA_VERSION
+    assert run_migrations(engine) == TARGET_SCHEMA_VERSION
     with engine.connect() as conn:
         page_columns = {column["name"] for column in inspect(conn).get_columns("scan_page_results")}
         scan_columns = {column["name"] for column in inspect(conn).get_columns("scan_executions")}
@@ -566,6 +570,31 @@ def test_schema_migration_v14_to_v15_snapshot_columns_and_downgrade(
             )
             assert definition["nullable"] is True
 
+    engine.dispose()
+
+
+def test_schema_migration_v15_to_v16_never_monitor_pages_and_downgrade(
+    tmp_path: Path,
+) -> None:
+    engine = build_engine(f"sqlite:///{(tmp_path / 'never-monitor-v16.db').as_posix()}")
+    assert run_migrations(engine) == TARGET_SCHEMA_VERSION
+    with engine.connect() as conn:
+        column = next(
+            item for item in inspect(conn).get_columns("monitored_sites")
+            if item["name"] == "never_monitor_pages"
+        )
+        assert column["nullable"] is False
+        assert conn.execute(text("SELECT COUNT(*) FROM monitored_sites")).scalar_one() == 0
+
+    assert downgrade_migrations(engine, target_version=15) == 15
+    assert downgrade_migrations(engine, target_version=15) == 15
+    with engine.connect() as conn:
+        assert "never_monitor_pages" not in {
+            item["name"] for item in inspect(conn).get_columns("monitored_sites")
+        }
+
+    assert run_migrations(engine) == TARGET_SCHEMA_VERSION
+    assert run_migrations(engine) == TARGET_SCHEMA_VERSION
     engine.dispose()
 
 
@@ -607,7 +636,7 @@ def test_scan_simulation_migration_v13_to_v14_and_downgrade(tmp_path: Path) -> N
         ):
             conn.execute(text(f"ALTER TABLE scan_executions DROP COLUMN {column}"))
 
-    assert run_migrations(engine) == 15
+    assert run_migrations(engine) == TARGET_SCHEMA_VERSION
     with engine.connect() as conn:
         values = conn.execute(
             text(
@@ -628,7 +657,7 @@ def test_scan_simulation_migration_v13_to_v14_and_downgrade(tmp_path: Path) -> N
             )
         ).one()
         assert tuple(values) == ("it-IT", 1, 2, 0)
-    assert run_migrations(engine) == 15
+    assert run_migrations(engine) == TARGET_SCHEMA_VERSION
     assert downgrade_migrations(engine, target_version=13) == 13
     with engine.connect() as conn:
         columns = {column["name"] for column in inspect(conn).get_columns("scan_executions")}
@@ -643,7 +672,7 @@ def test_scan_simulation_migration_v13_to_v14_and_downgrade(tmp_path: Path) -> N
 
 def test_cron_migration_backfill_and_rollback(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     engine = build_engine(f"sqlite:///{(tmp_path / 'cron.db').as_posix()}")
-    assert run_migrations(engine) == 15
+    assert run_migrations(engine) == TARGET_SCHEMA_VERSION
     with Session(engine) as session:
         for interval in (15, 120, 60, 7, 1440, 0):
             session.add(MonitoredSite(
@@ -657,7 +686,7 @@ def test_cron_migration_backfill_and_rollback(tmp_path: Path, caplog: pytest.Log
     with engine.connect() as conn:
         assert not fields & {column["name"] for column in inspect(conn).get_columns("monitored_sites")}
         assert conn.execute(text("SELECT COUNT(*) FROM monitored_sites")).scalar_one() == 6
-    assert run_migrations(engine) == 15
+    assert run_migrations(engine) == TARGET_SCHEMA_VERSION
     with engine.begin() as conn:
         rows = conn.execute(text(
             "SELECT scan_interval_minutes, cron_minute, cron_hour, cron_day, cron_month, cron_day_of_week "
@@ -677,7 +706,7 @@ def test_cron_migration_backfill_and_rollback(tmp_path: Path, caplog: pytest.Log
             "SELECT cron_hour FROM monitored_sites WHERE scan_interval_minutes = 120"
         )).scalar_one() == "*"
     assert "non rappresentabile" in caplog.text
-    assert run_migrations(engine) == 15
+    assert run_migrations(engine) == TARGET_SCHEMA_VERSION
     assert downgrade_migrations(engine, target_version=8) == 8
     with engine.connect() as conn:
         assert conn.execute(text("SELECT COUNT(*) FROM monitored_sites")).scalar_one() == 6
@@ -793,6 +822,11 @@ def test_fixed_pages_crud_validation_and_root_change(client: TestClient) -> None
                 "  ",
                 "https://portal.ogs.it/path?b=2&a=1#fragment",
             ],
+            "never_monitor_pages": [
+                "/it/area-riservata",
+                "https://portal.ogs.it/it/ricerca/",
+                "/it/area-riservata/",
+            ],
         },
     )
     assert created.status_code == 201
@@ -804,7 +838,12 @@ def test_fixed_pages_crud_validation_and_root_change(client: TestClient) -> None
         "https://portal.ogs.it/base/news",
         "https://portal.ogs.it/path?a=1&b=2",
     ]
+    assert result["never_monitor_pages"] == [
+        "https://portal.ogs.it/it/area-riservata",
+        "https://portal.ogs.it/it/ricerca",
+    ]
     assert client.get(f"/api/v1/sites/{site_id}").json()["fixed_pages"] == result["fixed_pages"]
+    assert client.get(f"/api/v1/sites/{site_id}").json()["never_monitor_pages"] == result["never_monitor_pages"]
 
     updated = client.patch(
         f"/api/v1/sites/{site_id}",
@@ -815,13 +854,27 @@ def test_fixed_pages_crud_validation_and_root_change(client: TestClient) -> None
         "https://portal.ogs.it/it/notizie",
         "https://portal.ogs.it/base/details",
     ]
+    assert updated.json()["never_monitor_pages"] == result["never_monitor_pages"]
+    updated_never_monitor = client.patch(
+        f"/api/v1/sites/{site_id}",
+        json={"never_monitor_pages": ["/private", "/private/", "/search"]},
+    )
+    assert updated_never_monitor.status_code == 200
+    assert updated_never_monitor.json()["never_monitor_pages"] == [
+        "https://portal.ogs.it/private",
+        "https://portal.ogs.it/search",
+    ]
     for bad_url in ("https://external.example/page", "//external.example/page", "/file.pdf", "ftp://portal.ogs.it/path"):
         assert client.patch(
             f"/api/v1/sites/{site_id}", json={"fixed_pages": [bad_url]}
         ).status_code == 422
         assert client.post(
             "/api/v1/sites",
-            json={"name": "Invalid site", "root_url": "https://other.ogs.it", "fixed_pages": [bad_url]},
+            json={
+                "name": "Invalid site",
+                "root_url": "https://other.ogs.it",
+                "never_monitor_pages": [bad_url],
+            },
         ).status_code == 422
     assert client.patch(
         f"/api/v1/sites/{site_id}", json={"root_url": "https://new.ogs.it"}
@@ -831,12 +884,21 @@ def test_fixed_pages_crud_validation_and_root_change(client: TestClient) -> None
     assert unchanged["fixed_pages"] == updated.json()["fixed_pages"]
     changed = client.patch(
         f"/api/v1/sites/{site_id}",
-        json={"root_url": "https://new.ogs.it", "fixed_pages": ["/valid"]},
+        json={
+            "root_url": "https://new.ogs.it",
+            "fixed_pages": ["/valid"],
+            "never_monitor_pages": ["/private"],
+        },
     )
     assert changed.status_code == 200
     assert changed.json()["fixed_pages"] == ["https://new.ogs.it/valid"]
+    assert changed.json()["never_monitor_pages"] == ["https://new.ogs.it/private"]
     assert client.patch(
         f"/api/v1/sites/{site_id}", json={"fixed_pages": [f"/page-{i}" for i in range(101)]}
+    ).status_code == 422
+    assert client.patch(
+        f"/api/v1/sites/{site_id}",
+        json={"never_monitor_pages": [f"/page-{i}" for i in range(101)]},
     ).status_code == 422
 
 
@@ -866,19 +928,26 @@ def test_discovery_fixed_pages_and_random_sample(monkeypatch: pytest.MonkeyPatch
     fixed = ["/fixed", "/required"]
     result = asyncio.run(
         crawler.discover_site_pages(
-            browser, "https://portal.ogs.it", 2, 1, fixed_pages=fixed
+            browser,
+            "https://portal.ogs.it",
+            2,
+            1,
+            fixed_pages=fixed,
+            never_monitor_pages=["/two", "/fixed"],
         )
     )
     assert result == [
         "https://portal.ogs.it/fixed",
         "https://portal.ogs.it/required",
-        "https://portal.ogs.it/two",
+        "https://portal.ogs.it/one",
         "https://portal.ogs.it/three",
     ]
     pool, count = sample.call_args.args
     assert count == 2
     assert len(pool) > count
     assert not set(pool).intersection(result[:2])
+    assert "https://portal.ogs.it/two" not in pool
+    assert "https://portal.ogs.it/fixed" in result
     assert len(set(result)) == len(result)
     assert page.close.await_count == 1
     assert context.close.await_count == 1
@@ -891,8 +960,17 @@ def test_discovery_fixed_pages_and_random_sample(monkeypatch: pytest.MonkeyPatch
     assert only_fixed == result[:2]
     assert asyncio.run(
         crawler.discover_site_pages(browser, "https://portal.ogs.it", 0, 1)
-    ) == ["https://portal.ogs.it/"]
-    assert browser.new_context.await_count == 1
+    ) == []
+    assert asyncio.run(
+        crawler.discover_site_pages(
+            browser,
+            "https://portal.ogs.it",
+            2,
+            1,
+            never_monitor_pages=["/", "/fixed", "/one", "/two", "/three"],
+        )
+    ) == []
+    assert browser.new_context.await_count == 2
     stopped = asyncio.run(
         crawler.discover_site_pages(
             browser, "https://portal.ogs.it", 2, 1,
@@ -900,10 +978,460 @@ def test_discovery_fixed_pages_and_random_sample(monkeypatch: pytest.MonkeyPatch
         )
     )
     assert stopped == result[:2]
-    assert page.close.await_count == 2
-    assert context.close.await_count == 2
+    assert page.close.await_count == 3
+    assert context.close.await_count == 3
 
 
+def test_crawl_with_no_discovered_pages_does_not_fall_back_to_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    browser = MagicMock()
+    browser.close = AsyncMock()
+    playwright = MagicMock()
+    playwright.chromium.launch = AsyncMock(return_value=browser)
+    manager = MagicMock()
+    manager.__aenter__ = AsyncMock(return_value=playwright)
+    manager.__aexit__ = AsyncMock(return_value=False)
+    monkeypatch.setattr(crawler, "async_playwright", lambda: manager)
+    monkeypatch.setattr(
+        crawler, "discover_site_pages", AsyncMock(return_value=[])
+    )
+    capture = AsyncMock()
+    monkeypatch.setattr(crawler, "capture_page_for_language", capture)
+
+    result = asyncio.run(
+        crawler.crawl_site(
+            1, 2, "https://portal.ogs.it", 15, 2, "en-US", 1, 1, 1,
+            never_monitor_pages=["/"],
+        )
+    )
+
+    assert result == []
+    capture.assert_not_awaited()
+    browser.close.assert_awaited_once()
+
+
+def _add_cleanup_scan(
+    db_session: Session,
+    site_id: int,
+    status: str,
+    page_url: str,
+    *,
+    baseline_promoted: bool = False,
+    is_baseline_created: bool = False,
+    raw_html_path: str = "raw.html",
+    normalized_text_path: str = "normalized.txt",
+    screenshot_path: str = "screenshot.png",
+) -> ScanExecution:
+    scan = ScanExecution(site_id=site_id, status=status, finished_at=utcnow())
+    db_session.add(scan)
+    db_session.flush()
+    db_session.add(
+        ScanPageResult(
+            scan_id=scan.id,
+            page_url=page_url,
+            language="en-US",
+            baseline_promoted=baseline_promoted,
+            is_baseline_created=is_baseline_created,
+            raw_html_path=raw_html_path,
+            normalized_text_path=normalized_text_path,
+            screenshot_path=screenshot_path,
+        )
+    )
+    db_session.flush()
+    return scan
+
+
+def test_cleanup_all_preserves_current_and_historical_baselines(
+    client: TestClient, db_session: Session,
+) -> None:
+    site_response = client.post(
+        "/api/v1/sites",
+        json={"name": "Cleanup all", "root_url": "https://cleanup-all.test"},
+    )
+    assert site_response.status_code == 201
+    site_id = site_response.json()["id"]
+    current_scan = _add_cleanup_scan(
+        db_session,
+        site_id,
+        "COMPLETED",
+        "https://cleanup-all.test/current",
+        is_baseline_created=True,
+        raw_html_path="current-baseline.html",
+        normalized_text_path="current-baseline.txt",
+        screenshot_path="current-baseline.png",
+    )
+    legacy_current_scan = _add_cleanup_scan(
+        db_session,
+        site_id,
+        "COMPLETED",
+        "https://cleanup-all.test/legacy",
+        raw_html_path="legacy-baseline.html",
+        normalized_text_path="legacy-baseline.txt",
+        screenshot_path="legacy-baseline.png",
+    )
+    promoted_scan = _add_cleanup_scan(
+        db_session,
+        site_id,
+        "COMPLETED",
+        "https://cleanup-all.test/historical",
+        baseline_promoted=True,
+        raw_html_path="promoted-baseline.html",
+        normalized_text_path="promoted-baseline.txt",
+        screenshot_path="promoted-baseline.png",
+    )
+    promoted_result = db_session.scalar(
+        select(ScanPageResult).where(ScanPageResult.scan_id == promoted_scan.id)
+    )
+    assert promoted_result is not None
+    promoted_result.llm_reasoning = "Contenuto approvato manualmente da admin@ogs.it."
+    removable_scan = _add_cleanup_scan(
+        db_session, site_id, "COMPLETED", "https://cleanup-all.test/temporary"
+    )
+    same_url_observation = _add_cleanup_scan(
+        db_session, site_id, "COMPLETED", "https://cleanup-all.test/current"
+    )
+    warning_scan = _add_cleanup_scan(
+        db_session, site_id, "WARNING", "https://cleanup-all.test/warning"
+    )
+    failed_scan = _add_cleanup_scan(
+        db_session, site_id, "FAILED", "https://cleanup-all.test/failed"
+    )
+    cancelled_scan = _add_cleanup_scan(
+        db_session, site_id, "CANCELLED", "https://cleanup-all.test/cancelled"
+    )
+    running_scan = ScanExecution(site_id=site_id, status="RUNNING")
+    db_session.add(running_scan)
+    db_session.add_all(
+        [
+            PageBaseline(
+                site_id=site_id,
+                page_url="https://cleanup-all.test/current",
+                language="en-US",
+                content_hash="current-hash",
+                normalized_text_path="current-baseline.txt",
+                raw_html_path="current-baseline.html",
+                screenshot_path="current-baseline.png",
+            ),
+            PageBaseline(
+                site_id=site_id,
+                page_url="https://cleanup-all.test/legacy",
+                language="en-US",
+                content_hash="legacy-hash",
+                normalized_text_path="legacy-baseline.txt",
+                raw_html_path="legacy-baseline.html",
+                screenshot_path="legacy-baseline.png",
+            ),
+            PageBaseline(
+                site_id=site_id,
+                page_url="https://cleanup-all.test/historical",
+                language="en-US",
+                content_hash="promoted-hash",
+                normalized_text_path="promoted-baseline.txt",
+                raw_html_path="promoted-baseline.html",
+                screenshot_path="promoted-baseline.png",
+            ),
+        ]
+    )
+    db_session.commit()
+    current_id = current_scan.id
+    legacy_current_id = legacy_current_scan.id
+    promoted_id = promoted_scan.id
+    removable_id = removable_scan.id
+    same_url_id = same_url_observation.id
+    warning_id = warning_scan.id
+    failed_id = failed_scan.id
+    cancelled_id = cancelled_scan.id
+    running_id = running_scan.id
+
+    selection = client.get(
+        f"/api/v1/sites/{site_id}/scans/cleanup-selection"
+    )
+    assert selection.status_code == 200
+    eligibility = {item["scan_id"]: item for item in selection.json()["items"]}
+    assert eligibility[current_id]["selectable"] is False
+    assert eligibility[legacy_current_id]["selectable"] is False
+    assert eligibility[promoted_id]["selectable"] is False
+    assert eligibility[removable_id]["selectable"] is True
+    assert eligibility[same_url_id]["selectable"] is True
+    assert eligibility[warning_id]["selectable"] is True
+    assert eligibility[failed_id]["selectable"] is True
+    assert eligibility[cancelled_id]["selectable"] is True
+    assert eligibility[running_id]["selectable"] is False
+
+    response = client.post(
+        f"/api/v1/sites/{site_id}/cleanup-history",
+        json={"mode": "all"},
+    )
+    assert response.status_code == 200
+    assert response.json() == {
+        "site_id": site_id,
+        "mode": "all",
+        "requested": 9,
+        "deleted": 5,
+        "skipped_protected": 3,
+        "skipped_running": 1,
+        "protected_pages": 3,
+    }
+
+    db_session.expire_all()
+    assert db_session.get(ScanExecution, removable_id) is None
+    assert db_session.get(ScanExecution, same_url_id) is None
+    assert db_session.get(ScanExecution, warning_id) is None
+    assert db_session.get(ScanExecution, failed_id) is None
+    assert db_session.get(ScanExecution, cancelled_id) is None
+    assert db_session.get(ScanExecution, current_id) is not None
+    assert db_session.get(ScanExecution, legacy_current_id) is not None
+    assert db_session.get(ScanExecution, promoted_id) is not None
+    assert db_session.get(ScanExecution, running_id) is not None
+    assert db_session.execute(
+        select(func.count(PageBaseline.id)).where(PageBaseline.site_id == site_id)
+    ).scalar_one() == 3
+    assert db_session.execute(
+        select(func.count(ScanPageResult.id)).where(
+            ScanPageResult.scan_id.in_([current_id, legacy_current_id, promoted_id])
+        )
+    ).scalar_one() == 3
+    assert db_session.execute(
+        select(func.count(ScanPageResult.id)).where(
+            ScanPageResult.scan_id == removable_id
+        )
+    ).scalar_one() == 0
+
+
+def test_cleanup_selected_is_admin_only_and_limited_to_selected_ids(
+    client: TestClient,
+    db_session: Session,
+    test_settings: Settings,
+) -> None:
+    site_response = client.post(
+        "/api/v1/sites",
+        json={"name": "Cleanup selected", "root_url": "https://cleanup-selected.test"},
+    )
+    assert site_response.status_code == 201
+    site_id = site_response.json()["id"]
+    protected_scan = _add_cleanup_scan(
+        db_session,
+        site_id,
+        "COMPLETED",
+        "https://cleanup-selected.test/promoted",
+        baseline_promoted=True,
+        raw_html_path="promoted-baseline.html",
+        normalized_text_path="promoted-baseline.txt",
+        screenshot_path="promoted-baseline.png",
+    )
+    selected_scan = _add_cleanup_scan(
+        db_session, site_id, "CANCELLED", "https://cleanup-selected.test/selected"
+    )
+    untouched_scan = _add_cleanup_scan(
+        db_session, site_id, "COMPLETED", "https://cleanup-selected.test/untouched"
+    )
+    db_session.add(
+        PageBaseline(
+            site_id=site_id,
+            page_url="https://cleanup-selected.test/promoted",
+            language="en-US",
+            content_hash="promoted-baseline-hash",
+            normalized_text_path="promoted-baseline.txt",
+            raw_html_path="promoted-baseline.html",
+            screenshot_path="promoted-baseline.png",
+        )
+    )
+    db_session.commit()
+    protected_id, selected_id, untouched_id = (
+        protected_scan.id,
+        selected_scan.id,
+        untouched_scan.id,
+    )
+
+    for role in ("Operator", "Viewer"):
+        _set_signed_session_cookie(
+            client,
+            {"user": {"email": f"{role.lower()}@ogs.it", "roles": [role]}},
+            test_settings.SECRET_KEY,
+        )
+        denied = client.post(
+            f"/api/v1/sites/{site_id}/cleanup-history",
+            json={"mode": "selected", "scan_ids": [selected_id]},
+        )
+        assert denied.status_code == 403
+
+    client.cookies.clear()
+    response = client.post(
+        f"/api/v1/sites/{site_id}/cleanup-history",
+        json={"mode": "selected", "scan_ids": [protected_id, selected_id]},
+    )
+    assert response.status_code == 200
+    assert response.json() == {
+        "site_id": site_id,
+        "mode": "selected",
+        "requested": 2,
+        "deleted": 1,
+        "skipped_protected": 1,
+        "skipped_running": 0,
+        "protected_pages": 1,
+    }
+    db_session.expire_all()
+    assert db_session.get(ScanExecution, selected_id) is None
+    assert db_session.get(ScanExecution, protected_id) is not None
+    assert db_session.get(ScanExecution, untouched_id) is not None
+
+
+def test_delete_site_baselines_is_admin_scoped_idempotent_and_preserves_history(
+    client: TestClient,
+    db_session: Session,
+    test_settings: Settings,
+) -> None:
+    site_response = client.post(
+        "/api/v1/sites",
+        json={"name": "Baseline deletion", "root_url": "https://baseline-delete.test"},
+    )
+    other_site_response = client.post(
+        "/api/v1/sites",
+        json={"name": "Other baselines", "root_url": "https://other-baselines.test"},
+    )
+    assert site_response.status_code == other_site_response.status_code == 201
+    site_id = site_response.json()["id"]
+    other_site_id = other_site_response.json()["id"]
+    page_url = "https://baseline-delete.test/current"
+    source_scan = _add_cleanup_scan(
+        db_session, site_id, "COMPLETED", page_url, is_baseline_created=True
+    )
+    promoted_scan = _add_cleanup_scan(
+        db_session,
+        site_id,
+        "WARNING",
+        "https://baseline-delete.test/promoted",
+        baseline_promoted=True,
+    )
+    ordinary_scan = _add_cleanup_scan(
+        db_session, site_id, "CANCELLED", "https://baseline-delete.test/ordinary"
+    )
+    running_scan = ScanExecution(site_id=site_id, status="RUNNING")
+    db_session.add(running_scan)
+    db_session.add_all(
+        [
+            PageBaseline(
+                site_id=site_id,
+                page_url=page_url,
+                language=language,
+                content_hash=f"hash-{language}",
+                normalized_text_path=f"baseline-{language}.txt",
+                raw_html_path=f"baseline-{language}.html",
+                screenshot_path=f"baseline-{language}.png",
+            )
+            for language in ("en-US", "it-IT")
+        ]
+        + [
+            PageBaseline(
+                site_id=site_id,
+                page_url="https://baseline-delete.test/second",
+                language="en-US",
+                content_hash="hash-second",
+                normalized_text_path="baseline-second.txt",
+                raw_html_path="baseline-second.html",
+                screenshot_path="baseline-second.png",
+            ),
+            PageBaseline(
+                site_id=other_site_id,
+                page_url="https://other-baselines.test/page",
+                language="en-US",
+                content_hash="other-hash",
+                normalized_text_path="other.txt",
+                raw_html_path="other.html",
+                screenshot_path="other.png",
+            ),
+        ]
+    )
+    snapshot = db_session.scalar(
+        select(ScanPageResult).where(ScanPageResult.scan_id == source_scan.id)
+    )
+    assert snapshot is not None
+    snapshot.baseline_screenshot_path = "snapshot-baseline.png"
+    snapshot.baseline_raw_html_path = "snapshot-baseline.html"
+    snapshot.baseline_normalized_text_path = "snapshot-baseline.txt"
+    snapshot.baseline_content_hash = "preserved-snapshot-hash"
+    db_session.commit()
+    scan_ids = {source_scan.id, promoted_scan.id, ordinary_scan.id, running_scan.id}
+
+    _set_signed_session_cookie(
+        client,
+        {"user": {"email": "operator@ogs.it", "roles": ["Operator"]}},
+        test_settings.SECRET_KEY,
+    )
+    assert client.post(f"/api/v1/sites/{site_id}/delete-baselines").status_code == 403
+    assert db_session.scalar(
+        select(func.count(PageBaseline.id)).where(PageBaseline.site_id == site_id)
+    ) == 3
+
+    _set_signed_session_cookie(
+        client,
+        {"user": {"email": "admin@ogs.it", "roles": ["Admin"]}},
+        test_settings.SECRET_KEY,
+    )
+    missing = client.post("/api/v1/sites/999999/delete-baselines")
+    assert missing.status_code == 404
+
+    response = client.post(f"/api/v1/sites/{site_id}/delete-baselines")
+    assert response.status_code == 200
+    assert response.json() == {
+        "site_id": site_id,
+        "deleted_count": 3,
+        "pages_count": 2,
+        "scans_unchanged": 4,
+        "remaining_baselines": 0,
+    }
+    db_session.expire_all()
+    assert {
+        scan.id
+        for scan in db_session.scalars(
+            select(ScanExecution).where(ScanExecution.site_id == site_id)
+        )
+    } == scan_ids
+    assert db_session.scalar(
+        select(func.count(PageBaseline.id)).where(PageBaseline.site_id == other_site_id)
+    ) == 1
+
+    repeated = client.post(f"/api/v1/sites/{site_id}/delete-baselines")
+    assert repeated.status_code == 200
+    assert repeated.json() == {
+        "site_id": site_id,
+        "deleted_count": 0,
+        "pages_count": 0,
+        "scans_unchanged": 4,
+        "remaining_baselines": 0,
+    }
+
+    detail = client.get(f"/api/v1/scans/{source_scan.id}")
+    assert detail.status_code == 200
+    saved_snapshot = detail.json()["page_results"][0]
+    assert saved_snapshot["baseline_content_hash"] == "preserved-snapshot-hash"
+    assert saved_snapshot["baseline_normalized_text_path"] == "snapshot-baseline.txt"
+    assert saved_snapshot["has_baseline"] is True
+
+    selection = client.get(f"/api/v1/sites/{site_id}/scans/cleanup-selection")
+    assert selection.status_code == 200
+    selectable = {item["scan_id"]: item["selectable"] for item in selection.json()["items"]}
+    assert selectable == {
+        source_scan.id: True,
+        promoted_scan.id: True,
+        ordinary_scan.id: True,
+        running_scan.id: False,
+    }
+    cleanup = client.post(
+        f"/api/v1/sites/{site_id}/cleanup-history", json={"mode": "all"}
+    )
+    assert cleanup.status_code == 200
+    assert cleanup.json() == {
+        "site_id": site_id,
+        "mode": "all",
+        "requested": 4,
+        "deleted": 3,
+        "skipped_protected": 0,
+        "skipped_running": 1,
+        "protected_pages": 0,
+    }
+    assert db_session.get(ScanExecution, running_scan.id) is not None
 def test_crawl_captures_fixed_pages_for_each_language(monkeypatch: pytest.MonkeyPatch) -> None:
     browser = MagicMock()
     browser.close = AsyncMock()
@@ -1016,8 +1544,78 @@ def test_simulation_site_crud_and_scan_snapshot(client: TestClient, db_session: 
     summary = client.get(f"/api/v1/sites/{site_id}/scans").json()["items"][0]
     detail = client.get(f"/api/v1/scans/{scan.id}").json()
     assert (summary["simulated_agents_count"], summary["simulated_referers_count"]) == (2, 0)
+    assert (
+        summary["unique_languages_count"],
+        summary["unique_agents_count"],
+        summary["unique_referers_count"],
+    ) == (None, None, None)
     assert detail["simulated_referers"] is None
     assert detail["site_static_language"] == "en-US"
+
+
+def test_scan_history_counts_unique_parameters_from_page_results(
+    client: TestClient, db_session: Session
+) -> None:
+    created = client.post(
+        "/api/v1/sites",
+        json={
+            "name": "Parameter counts",
+            "root_url": "https://parameters.test",
+            "random_languages_count": 7,
+            "simulated_agents_count": 9,
+            "simulated_referers_count": 8,
+        },
+    )
+    assert created.status_code == 201
+    site = db_session.get(MonitoredSite, created.json()["id"])
+    assert site is not None
+    scan = scanner_service.create_scan_execution(db_session, site)
+    scan.status = "COMPLETED"
+    scan.pages_scanned = 4
+    scan.finished_at = utcnow()
+    db_session.add_all(
+        [
+            ScanPageResult(
+                scan_id=scan.id,
+                page_url=f"https://parameters.test/page-{index}",
+                language=language,
+                simulated_agent=agent,
+                simulated_referer=referer,
+                raw_html_path=f"html-{index}",
+                normalized_text_path=f"text-{index}",
+                screenshot_path=f"screen-{index}",
+            )
+            for index, (language, agent, referer) in enumerate(
+                [
+                    ("en-US", "Agent A", "https://google.test/"),
+                    ("it-IT", "Agent B", ""),
+                    ("en-US", "Agent A", None),
+                    ("en-US", "Agent B", "N/D"),
+                ],
+                start=1,
+            )
+        ]
+    )
+    db_session.commit()
+
+    summary = client.get(f"/api/v1/sites/{site.id}/scans").json()["items"][0]
+    detail = client.get(f"/api/v1/scans/{scan.id}").json()
+    assert (
+        summary["unique_languages_count"],
+        summary["unique_agents_count"],
+        summary["unique_referers_count"],
+    ) == (2, 2, 3)
+    assert (
+        summary["random_languages_count"],
+        summary["simulated_agents_count"],
+        summary["simulated_referers_count"],
+    ) == (7, 9, 8)
+    assert [row["simulated_agent"] for row in detail["page_results"]] == [
+        "Agent A",
+        "Agent B",
+        "Agent A",
+        "Agent B",
+    ]
 
 
 def test_crawl_all_simulation_combinations(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1166,10 +1764,44 @@ def test_simulation_end_to_end_shared_baseline(
     )
     assert db_session.execute(select(func.count(PageBaseline.id)).where(PageBaseline.site_id == site.id)).scalar_one() == 1
 
+    first_scan_id = scan_id
+    deleted = client.post(f"/api/v1/sites/{site.id}/delete-baselines")
+    assert deleted.status_code == 200 and deleted.json()["deleted_count"] == 1
+    recreated_scan = scanner_service.create_scan_execution(db_session, site)
+    scan_id = recreated_scan.id
+    asyncio.run(scanner_service.execute_scan_background(scan_id))
+    db_session.expire_all()
+    recreated_detail = client.get(f"/api/v1/scans/{scan_id}")
+    assert recreated_detail.status_code == 200
+    assert sum(
+        row["is_baseline_created"]
+        for row in recreated_detail.json()["page_results"]
+    ) == 1
+    assert db_session.scalar(
+        select(func.count(PageBaseline.id)).where(PageBaseline.site_id == site.id)
+    ) == 1
+    selection = client.get(f"/api/v1/sites/{site.id}/scans/cleanup-selection")
+    assert selection.status_code == 200
+    selectable = {item["scan_id"]: item["selectable"] for item in selection.json()["items"]}
+    assert selectable == {scan_id: False, first_scan_id: True}
+    cleanup = client.post(f"/api/v1/sites/{site.id}/cleanup-history", json={"mode": "all"})
+    assert cleanup.status_code == 200
+    assert cleanup.json() == {
+        "site_id": site.id,
+        "mode": "all",
+        "requested": 2,
+        "deleted": 1,
+        "skipped_protected": 1,
+        "skipped_running": 0,
+        "protected_pages": 1,
+    }
+    assert db_session.get(ScanExecution, first_scan_id) is None
+    assert db_session.get(ScanExecution, scan_id) is not None
+
 
 def test_simulation_migration_upgrade_and_downgrade(tmp_path: Path) -> None:
     engine = build_engine(f"sqlite:///{(tmp_path / 'simulation.db').as_posix()}")
-    assert run_migrations(engine) == 15
+    assert run_migrations(engine) == TARGET_SCHEMA_VERSION
     with Session(engine) as session:
         session.add(MonitoredSite(name="Keep", root_url="https://keep.test"))
         session.commit()
@@ -1177,8 +1809,8 @@ def test_simulation_migration_upgrade_and_downgrade(tmp_path: Path) -> None:
     with engine.connect() as conn:
         assert "simulated_agents_count" not in {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
         assert conn.execute(text("SELECT name FROM monitored_sites")).scalar_one() == "Keep"
-    assert run_migrations(engine) == 15
-    assert run_migrations(engine) == 15
+    assert run_migrations(engine) == TARGET_SCHEMA_VERSION
+    assert run_migrations(engine) == TARGET_SCHEMA_VERSION
     with engine.connect() as conn:
         assert tuple(conn.execute(text("SELECT simulated_agents_count, simulated_referers_count FROM monitored_sites")).one()) == (1, 1)
         assert {"simulated_agents", "simulated_referers"} <= {c["name"] for c in inspect(conn).get_columns("scan_executions")}
@@ -1205,7 +1837,7 @@ def test_baseline_promotion_migration_upgrade_and_downgrade(tmp_path: Path) -> N
         assert "baseline_promoted" not in {
             c["name"] for c in inspect(conn).get_columns("scan_page_results")
         }
-    assert run_migrations(engine) == 15
+    assert run_migrations(engine) == TARGET_SCHEMA_VERSION
     with engine.connect() as conn:
         column = next(
             c for c in inspect(conn).get_columns("scan_page_results")
@@ -1219,13 +1851,13 @@ def test_baseline_promotion_migration_upgrade_and_downgrade(tmp_path: Path) -> N
         assert "baseline_promoted" not in {
             c["name"] for c in inspect(conn).get_columns("scan_page_results")
         }
-    assert run_migrations(engine) == 15
+    assert run_migrations(engine) == TARGET_SCHEMA_VERSION
     engine.dispose()
 
 
 def test_coherent_baseline_migration_upgrade_and_downgrade(tmp_path: Path) -> None:
     engine = build_engine(f"sqlite:///{(tmp_path / 'coherent.db').as_posix()}")
-    assert run_migrations(engine) == 15
+    assert run_migrations(engine) == TARGET_SCHEMA_VERSION
     with Session(engine) as session:
         session.add(MonitoredSite(name="Keep", root_url="https://keep.test", save_coherent_as_baseline=True))
         session.commit()
@@ -1233,8 +1865,8 @@ def test_coherent_baseline_migration_upgrade_and_downgrade(tmp_path: Path) -> No
     with engine.connect() as conn:
         assert "save_coherent_as_baseline" not in {c["name"] for c in inspect(conn).get_columns("monitored_sites")}
         assert conn.execute(text("SELECT name FROM monitored_sites")).scalar_one() == "Keep"
-    assert run_migrations(engine) == 15
-    assert run_migrations(engine) == 15
+    assert run_migrations(engine) == TARGET_SCHEMA_VERSION
+    assert run_migrations(engine) == TARGET_SCHEMA_VERSION
     with engine.connect() as conn:
         assert conn.execute(text("SELECT save_coherent_as_baseline FROM monitored_sites")).scalar_one() == 0
     engine.dispose()
@@ -1998,14 +2630,14 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
     test_settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Health check includes version 2.9.3
+    # Health check includes version 2.9.8
     health_resp = client.get("/health")
     assert health_resp.status_code == 200
-    assert health_resp.json()["version"] == "2.9.3"
+    assert health_resp.json()["version"] == "2.9.8"
 
     index_resp = client.get("/")
     assert index_resp.status_code == 200
-    assert "/static/app.js?v=2.9.3" in index_resp.text
+    assert "/static/app.js?v=2.9.8" in index_resp.text
 
     # GET /api/v1/sites/languages returns full catalog (must not collide with /{site_id})
     langs_resp = client.get("/api/v1/sites/languages")
@@ -2976,11 +3608,15 @@ def test_notification_preview_markup_and_site_field_order(client: TestClient) ->
     assert approve_button is not None and approve_button.get("x-show") == "canManage"
     assert [field.get("x-model") for field in site_tab.select("input, textarea, select")] == [
         "siteForm.name", "siteForm.root_url", "siteForm.fixed_pages_text",
-        "siteForm.context_description", "siteForm.notification_list_id",
+        "siteForm.never_monitor_pages_text", "siteForm.context_description",
+        "siteForm.notification_list_id",
     ]
     assert [field.get("id") for field in site_tab.select("textarea, select")] == [
-        "site_fixed_pages", "site_context_description", "site_notification_list",
+        "site_fixed_pages", "site_never_monitor_pages",
+        "site_context_description", "site_notification_list",
     ]
+    assert site_tab.select_one("#site_never_monitor_pages") is not None
+    assert "Le pagine indicate anche tra le fisse restano monitorate" in site_tab.get_text()
     assert [field.get("x-model") or field.get("x-model.number") for field in scan_tab.select("input, select")] == [
         "localeSearch", "siteForm.static_language", "siteForm.random_languages_count",
         "siteForm.simulated_agents_count", "siteForm.simulated_referers_count", "siteForm.save_coherent_as_baseline",
@@ -2997,10 +3633,77 @@ def test_notification_preview_markup_and_site_field_order(client: TestClient) ->
         assert (simulation_input.get("min"), simulation_input.get("max"), simulation_input.get("step")) == ("0", "20", "1")
         assert "0 =" in simulation_input.parent.find("p").get_text()
     assert "selezionati casualmente per ogni pagina" in scan_tab.get_text()
-    assert soup.find("th", string="N. PARAMETRI CASUALI") is not None
-    assert soup.find(attrs={"x-text": "scanRandomLanguageCount(item)"}) is not None
-    assert soup.find(attrs={"x-text": "item.simulated_agents_count ?? 'N/D'"}) is not None
-    assert soup.find(attrs={"x-text": "item.simulated_referers_count ?? 'N/D'"}) is not None
+    assert soup.find("th", string="PARAMETRI SCANSIONE") is not None
+    assert soup.find("input", attrs={"aria-label": "Seleziona tutte le scansioni eliminabili"}) is not None
+    history_button = soup.find("button", attrs={"@click": "openSiteHistory(site)"})
+    scan_button = soup.find("button", attrs={"@click": "triggerScan(site)"})
+    delete_baselines_button = soup.find(
+        "button", attrs={"@click": "deleteSiteBaselines(site)"}
+    )
+    cleanup_dashboard_button = soup.find(
+        "button", attrs={"@click": "openHistoryCleanup(site, 'all')"}
+    )
+    edit_button = soup.find("button", attrs={"@click": "openSiteModal(site)"})
+    delete_button = soup.find("button", attrs={"@click": "deleteSite(site)"})
+    assert history_button is not None and cleanup_dashboard_button is not None
+    assert scan_button is not None and delete_baselines_button is not None
+    assert delete_baselines_button.get("x-show") == "isAdmin"
+    assert delete_baselines_button.get("class") is not None
+    assert "w-32" in scan_button["class"] and "w-32" in delete_baselines_button["class"]
+    assert scan_button.parent is delete_baselines_button.parent
+    assert scan_button.find_next_sibling() is delete_baselines_button
+    assert "flex-col" in scan_button.parent["class"]
+    assert {"bg-sky-50", "hover:bg-sky-100", "border-sky-200"} <= set(
+        delete_baselines_button["class"]
+    )
+    assert "text-rose-600" in delete_baselines_button["class"]
+    assert edit_button is not None and delete_button is not None
+    assert "w-32" in history_button["class"]
+    assert "w-32" in cleanup_dashboard_button["class"]
+    assert history_button.parent is cleanup_dashboard_button.parent
+    assert "bg-slate-100" in history_button["class"]
+    assert "bg-slate-100" in cleanup_dashboard_button["class"]
+    assert "text-rose-600" in cleanup_dashboard_button["class"]
+    assert "w-24" in edit_button["class"] and "w-24" in delete_button["class"]
+    assert edit_button.parent is delete_button.parent
+    history_cleanup_button = soup.find(
+        "button", attrs={"@click": "openHistoryCleanup(selectedSite, 'selected')"}
+    )
+    assert history_cleanup_button is not None
+    assert "Pulizia storico" in str(history_cleanup_button)
+    assert history_cleanup_button.get(":disabled") == "!hasSelectedHistoryScans"
+    assert "Seleziona almeno una scansione eliminabile" in history_cleanup_button.get(":title")
+    assert {"w-32", "bg-slate-100", "hover:bg-slate-200", "text-rose-600"} <= set(
+        history_cleanup_button["class"]
+    )
+    assert {"text-xs", "font-semibold", "px-2.5", "py-1.5"} <= set(
+        cleanup_dashboard_button["class"]
+    )
+    assert {"text-xs", "font-semibold", "px-2.5", "py-1.5"} <= set(
+        history_cleanup_button["class"]
+    )
+    cleanup_dialog = soup.find("div", attrs={"x-show": "historyCleanupDialog.open"})
+    assert cleanup_dialog is not None
+    assert "non verranno comunque eliminate le pagine" in cleanup_dialog.get_text().lower()
+    assert soup.find(attrs={"x-text": "item.unique_languages_count ?? 'N/D'"}) is not None
+    assert soup.find(attrs={"x-text": "item.unique_agents_count ?? 'N/D'"}) is not None
+    assert soup.find(attrs={"x-text": "item.unique_referers_count ?? 'N/D'"}) is not None
+    assert soup.find(attrs={"x-text": "scanUniqueAgentCount(scanDetail)"}) is not None
+    assert soup.find(attrs={"x-text": "scanUniqueRefererCount(scanDetail)"}) is not None
+    assert "Agent random utilizzati:" in str(soup)
+    assert "Referer random utilizzati:" in str(soup)
+    baseline_dialog = soup.find(
+        "div", attrs={"x-show": "isAdmin && deleteBaselineDialog.open"}
+    )
+    assert baseline_dialog is not None
+    assert (
+        "Vuoi eliminare tutte le baseline di questo sito? Lo storico delle scansioni resta salvato."
+        in baseline_dialog.get_text()
+    )
+    assert "Azione irreversibile" in baseline_dialog.get_text()
+    assert "Le nuove scansioni potranno ricreare le baseline." in baseline_dialog.get_text()
+    assert baseline_dialog.find("button", attrs={"@click": "deleteBaselineDialog.open = false"})
+    assert baseline_dialog.find("button", attrs={"@click": "confirmDeleteSiteBaselines()"})
     assert soup.find(attrs={"x-text": "pageSimulationSummary(row)"}) is not None
     assert soup.find(attrs={"x-text": "scanRandomLanguagesPreview(scanDetail)"}) is not None
     create_site_button = soup.find("button", attrs={"@click": "openCreateSiteModal()"})
@@ -3037,6 +3740,80 @@ def test_notification_preview_markup_and_site_field_order(client: TestClient) ->
     assert iframe is not None and iframe.has_attr("sandbox") and iframe["sandbox"] in ("", [])
     assert iframe.get(":srcdoc") == "emailPreview.html_body"
     assert modal.find("template", attrs={"x-if": "!emailPreview || !emailPreview.html_body"})
+
+
+def test_delete_baselines_ui_controller() -> None:
+    with sync_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Browser Chromium di Playwright non installato")
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_page()
+            page.add_script_tag(path=str(Path(__file__).resolve().parents[1] / "app" / "static" / "app.js"))
+            result = page.evaluate("""async () => {
+                const app = sentinelApp();
+                const site = {id: 41, name: 'Portale'};
+                const requests = [];
+                const refreshes = [];
+                const messages = [];
+                app.apiFetch = async (url, options) => {
+                    requests.push([url, options.method]);
+                    return {deleted_count: 2, pages_count: 1, scans_unchanged: 5, remaining_baselines: 0};
+                };
+                app.loadSites = async () => {
+                    refreshes.push('sites');
+                    app.sites = [site];
+                };
+                app.openSiteHistory = async (selected, pageNumber) => {
+                    refreshes.push(`history:${selected.id}:${pageNumber}`);
+                };
+                app.fetchScanDetailData = async (scanId) => refreshes.push(`detail:${scanId}`);
+                app.notify = (message, type) => messages.push([message, type]);
+
+                app.user = {roles: ['Operator']};
+                app.deleteSiteBaselines(site);
+                const operatorDenied = !app.deleteBaselineDialog.open;
+
+                app.user = {roles: ['Admin']};
+                app.deleteSiteBaselines(site);
+                const cancelOpened = app.deleteBaselineDialog.open;
+                app.deleteBaselineDialog.open = false;
+                const requestsAfterCancel = requests.length;
+
+                app.selectedSite = site;
+                app.view = 'history';
+                app.scanHistory.page = 3;
+                app.deleteSiteBaselines(site);
+                await app.confirmDeleteSiteBaselines();
+
+                app.view = 'scan_detail';
+                app.scanDetail = {id: 92, site_id: site.id};
+                app.deleteSiteBaselines(site);
+                await app.confirmDeleteSiteBaselines();
+                return {
+                    operatorDenied, cancelOpened, requestsAfterCancel, requests,
+                    refreshes, messages, dialogClosed: !app.deleteBaselineDialog.open,
+                    loadingReset: !app.deleteBaselineDialog.loading
+                };
+            }""")
+            assert result == {
+                "operatorDenied": True,
+                "cancelOpened": True,
+                "requestsAfterCancel": 0,
+                "requests": [
+                    ["/api/v1/sites/41/delete-baselines", "POST"],
+                    ["/api/v1/sites/41/delete-baselines", "POST"],
+                ],
+                "refreshes": ["sites", "history:41:3", "sites", "detail:92"],
+                "messages": [
+                    ["Eliminate 2 baseline su 1 URL; 5 scansioni mantenute e 0 baseline residue.", "success"],
+                    ["Eliminate 2 baseline su 1 URL; 5 scansioni mantenute e 0 baseline residue.", "success"],
+                ],
+                "dialogClosed": True,
+                "loadingReset": True,
+            }
+        finally:
+            browser.close()
 
 
 def test_site_form_native_validation_focuses_first_invalid_tab() -> None:
@@ -3118,7 +3895,7 @@ def test_dashboard_version_sorting_and_combined_filters() -> None:
                 window.fetch = async () => ({
                     status: 200, ok: true,
                     headers: {get: () => 'application/json'},
-                    json: async () => ({version: '2.9.3'})
+                    json: async () => ({version: '2.9.8'})
                 });
                 const app = sentinelApp();
                 await app.loadAppVersion();
@@ -3150,6 +3927,12 @@ def test_dashboard_version_sorting_and_combined_filters() -> None:
                 const pageSummary = app.pageSimulationSummary(pageRow);
                 const pageFirst = app.isFirstPageResult(pageRow);
                 const pageSecond = app.isFirstPageResult(app.scanDetail.page_results[1]);
+                const uniqueAgentCount = app.scanUniqueAgentCount(app.scanDetail);
+                const uniqueRefererCount = app.scanUniqueRefererCount(app.scanDetail);
+                const missingAgentCount = app.scanUniqueAgentCount({page_results: []});
+                const placeholderRefererCount = app.scanUniqueRefererCount({
+                    page_results: [{simulated_referer: 'N/D'}]
+                });
                 const randomLanguageCount = app.scanRandomLanguageCount({
                     languages_used: ['it-IT', 'en-US', 'fr-FR'], site_static_language: 'it-IT',
                     pages_scanned: 3, status: 'COMPLETED'
@@ -3199,17 +3982,43 @@ def test_dashboard_version_sorting_and_combined_filters() -> None:
                 const adminState = {canManage: app.canManage, isAdmin: app.isAdmin};
                 await app.openCreateSiteModal();
                 adminState.modalCalls = modalCalls.length;
+                app.selectedSite = {id: 55};
+                app.setHistoryCleanupOptions([
+                    {scan_id: '1', selectable: true},
+                    {scan_id: 2, selectable: false},
+                    {scan_id: 3, selectable: true}
+                ], 55);
+                const normalizedOptionSelectable = app.isHistoryScanSelectable(1);
+                const hasNoSelectedScans = app.hasSelectedHistoryScans;
+                app.toggleAllHistoryScans(true);
+                const selectedAll = [...app.selectedHistoryScanIds];
+                const hasSelectedScans = app.hasSelectedHistoryScans;
+                const allChecked = app.allSelectableHistoryScansSelected;
+                app.toggleHistoryScan(1, false);
+                const partiallyChecked = app.someSelectableHistoryScansSelected;
+                app.selectedSite = {id: 56};
+                const staleOptionSelectable = app.isHistoryScanSelectable(1);
+                const staleSelectionAvailable = app.hasSelectedHistoryScans;
+                app.toggleAllHistoryScans(false);
+                const deselectedCount = app.selectedHistoryScanIds.length;
                 app.resetDashboardFilters();
                 return {
                     version: app.appVersion, sorted, filtered, suspended, cleared: app.dashboardFilters,
-                    pageSummary, pageFirst, pageSecond, randomLanguageCount,
+                    pageSummary, pageFirst, pageSecond, uniqueAgentCount,
+                    uniqueRefererCount, missingAgentCount, placeholderRefererCount,
+                    randomLanguageCount,
                     missingLanguageCount, incompleteLanguageCount, runningPartialCount,
                     summaryFallbackCount, unknownCount, languagesPreview, noRandomPreview,
-                    operatorState, adminState
+                    operatorState, adminState,
+                    selectionState: {
+                        selectedAll, allChecked, partiallyChecked, deselectedCount,
+                        normalizedOptionSelectable, staleOptionSelectable,
+                        hasNoSelectedScans, hasSelectedScans, staleSelectionAvailable
+                    }
                 };
             }""")
             assert result == {
-                "version": "2.9.3",
+                "version": "2.9.8",
                 "sorted": [1, 2, 3, 4, 6, 8, 5, 7],
                 "filtered": [6],
                 "suspended": [7],
@@ -3217,6 +4026,10 @@ def test_dashboard_version_sorting_and_combined_filters() -> None:
                 "pageSummary": "Agent usati (2): Agent A | Agent B · Referer usati (2): Diretto | https://google.test/",
                 "pageFirst": True,
                 "pageSecond": False,
+                "uniqueAgentCount": 2,
+                "uniqueRefererCount": 2,
+                "missingAgentCount": "N/D",
+                "placeholderRefererCount": 1,
                 "randomLanguageCount": 2,
                 "missingLanguageCount": "N/D",
                 "incompleteLanguageCount": 2,
@@ -3227,6 +4040,17 @@ def test_dashboard_version_sorting_and_combined_filters() -> None:
                 "noRandomPreview": "N/D",
                 "operatorState": {"canManage": True, "isAdmin": False, "modalCalls": 0},
                 "adminState": {"canManage": True, "isAdmin": True, "modalCalls": 1},
+                "selectionState": {
+                    "selectedAll": [1, 3],
+                    "allChecked": True,
+                    "partiallyChecked": True,
+                    "deselectedCount": 0,
+                    "normalizedOptionSelectable": True,
+                    "staleOptionSelectable": False,
+                    "hasNoSelectedScans": False,
+                    "hasSelectedScans": True,
+                    "staleSelectionAvailable": False,
+                },
             }
         finally:
             browser.close()

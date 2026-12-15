@@ -1,6 +1,7 @@
 """Pydantic schemas for MonitoredSite CRUD, locale options, and scan trigger operations."""
 
 from datetime import datetime
+from typing import Literal
 
 from apscheduler.triggers.cron import CronTrigger
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
@@ -11,7 +12,7 @@ from app.core.locales import (
     DEFAULT_STATIC_LANGUAGE,
     is_supported_locale,
 )
-from app.services.crawler import normalize_fixed_pages
+from app.services.crawler import normalize_fixed_pages, normalize_never_monitor_pages
 
 
 def _validate_cron_fields(
@@ -66,6 +67,7 @@ class SiteBase(BaseModel):
     cron_day_of_week: str = Field(default="*", min_length=1, max_length=64)
     max_pages: int = Field(default=15, ge=0, le=200)
     fixed_pages: list[str] = Field(default_factory=list, max_length=100)
+    never_monitor_pages: list[str] = Field(default_factory=list, max_length=100)
     notification_list_id: int | None = Field(default=None, ge=1)
     crawl_depth: int = Field(default=2, ge=0, le=5)
     diff_threshold: float = Field(default=2.0, ge=0.0, le=100.0)
@@ -100,6 +102,9 @@ class SiteBase(BaseModel):
     @model_validator(mode="after")
     def validate_fixed_pages(self) -> "SiteBase":
         self.fixed_pages = normalize_fixed_pages(self.root_url, self.fixed_pages)
+        self.never_monitor_pages = normalize_never_monitor_pages(
+            self.root_url, self.never_monitor_pages
+        )
         return self
 
 
@@ -128,6 +133,7 @@ class SiteUpdate(BaseModel):
     cron_day_of_week: str | None = Field(default=None, min_length=1, max_length=64)
     max_pages: int | None = Field(default=None, ge=0, le=200)
     fixed_pages: list[str] | None = Field(default=None, max_length=100)
+    never_monitor_pages: list[str] | None = Field(default=None, max_length=100)
     notification_list_id: int | None = Field(default=None, ge=1)
     crawl_depth: int | None = Field(default=None, ge=0, le=5)
     diff_threshold: float | None = Field(default=None, ge=0.0, le=100.0)
@@ -216,3 +222,59 @@ class ScanStopResponse(BaseModel):
     site_id: int
     status: str
     message: str
+
+
+class CleanupHistoryRequest(BaseModel):
+    """Request to remove all eligible site history or a selected subset."""
+
+    mode: Literal["all", "selected"]
+    scan_ids: list[int] | None = Field(default=None, max_length=5000)
+
+    @model_validator(mode="after")
+    def validate_scan_ids(self) -> "CleanupHistoryRequest":
+        if self.mode == "selected":
+            if not self.scan_ids:
+                raise ValueError("scan_ids è obbligatorio per la modalità selected.")
+            if len(set(self.scan_ids)) != len(self.scan_ids):
+                raise ValueError("scan_ids non può contenere duplicati.")
+        elif self.scan_ids:
+            raise ValueError("scan_ids non è ammesso per la modalità all.")
+        return self
+
+
+class CleanupSelectionItem(BaseModel):
+    """Eligibility and reason for a scan in the site-wide history selector."""
+
+    scan_id: int
+    status: str
+    selectable: bool
+    reason: str | None = None
+
+
+class CleanupSelectionResponse(BaseModel):
+    """All scan IDs and cleanup eligibility for cross-page selection."""
+
+    site_id: int
+    items: list[CleanupSelectionItem]
+
+
+class CleanupHistoryResponse(BaseModel):
+    """Counts for a history cleanup request."""
+
+    site_id: int
+    mode: Literal["all", "selected"]
+    requested: int
+    deleted: int
+    skipped_protected: int
+    skipped_running: int
+    protected_pages: int
+
+
+class DeleteBaselinesResponse(BaseModel):
+    """Counts for removing the current baselines of a site."""
+
+    site_id: int
+    deleted_count: int
+    pages_count: int
+    scans_unchanged: int
+    remaining_baselines: int

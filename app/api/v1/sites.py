@@ -1,8 +1,10 @@
 """REST API v1 endpoints for MonitoredSite CRUD, locale catalog, and immediate scan triggering."""
 
+import logging
+
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response, status
-from sqlalchemy import desc, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import delete, desc, func, or_, select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -12,8 +14,19 @@ from app.core.locales import (
     SUPPORTED_LOCALES,
 )
 from app.core.security import AuthenticatedUser, get_current_user, require_roles
-from app.models.domain import DistributionList, MonitoredSite, ScanExecution
+from app.models.domain import (
+    DistributionList,
+    MonitoredSite,
+    PageBaseline,
+    ScanExecution,
+    ScanPageResult,
+)
 from app.schemas.site import (
+    CleanupHistoryRequest,
+    CleanupHistoryResponse,
+    CleanupSelectionItem,
+    CleanupSelectionResponse,
+    DeleteBaselinesResponse,
     LocaleOption,
     ScanStopResponse,
     ScanTriggerResponse,
@@ -22,7 +35,7 @@ from app.schemas.site import (
     SiteUpdate,
     _validate_cron_fields,
 )
-from app.services.crawler import normalize_fixed_pages
+from app.services.crawler import normalize_fixed_pages, normalize_never_monitor_pages
 from app.services.scanner_service import (
     create_scan_execution,
     execute_scan_background,
@@ -31,6 +44,41 @@ from app.services.scanner_service import (
 from app.services.scheduler import sentinel_scheduler
 
 router = APIRouter(prefix="/sites", tags=["Monitored Sites"])
+logger = logging.getLogger(__name__)
+
+
+def _baseline_source_predicate(site_id: int):
+    """Match result artifacts referenced by a current baseline for the site."""
+    current_baseline_source = (
+        select(PageBaseline.id)
+        .where(
+            PageBaseline.site_id == site_id,
+            PageBaseline.page_url == ScanPageResult.page_url,
+            or_(
+                PageBaseline.raw_html_path == ScanPageResult.raw_html_path,
+                PageBaseline.normalized_text_path == ScanPageResult.normalized_text_path,
+                PageBaseline.screenshot_path == ScanPageResult.screenshot_path,
+            ),
+        )
+        .exists()
+    )
+    return current_baseline_source
+
+
+def _protected_scan_ids(db: Session, site_id: int) -> set[int]:
+    """Protect baseline source scans only while the site has current baselines."""
+    if db.scalar(
+        select(PageBaseline.id).where(PageBaseline.site_id == site_id).limit(1)
+    ) is None:
+        return set()
+    return set(
+        db.execute(
+            select(ScanPageResult.scan_id)
+            .join(ScanExecution, ScanExecution.id == ScanPageResult.scan_id)
+            .where(ScanExecution.site_id == site_id, _baseline_source_predicate(site_id))
+            .distinct()
+        ).scalars()
+    )
 
 
 def _enrich_site_response(db: Session, site: MonitoredSite) -> SiteResponse:
@@ -69,6 +117,7 @@ def _enrich_site_response(db: Session, site: MonitoredSite) -> SiteResponse:
         cron_day_of_week=str(site.cron_day_of_week or "*").strip() or "*",
         max_pages=site.max_pages,
         fixed_pages=list(site.fixed_pages or []),
+        never_monitor_pages=list(site.never_monitor_pages or []),
         notification_list_id=site.notification_list_id,
         notification_list_name=site.notification_list.name if site.notification_list else None,
         crawl_depth=site.crawl_depth,
@@ -120,6 +169,185 @@ def get_site(
     return _enrich_site_response(db, site)
 
 
+@router.get(
+    "/{site_id}/scans/cleanup-selection",
+    response_model=CleanupSelectionResponse,
+)
+def list_cleanup_selection(
+    site_id: int,
+    db: Session = Depends(get_db),
+    _: AuthenticatedUser = Depends(get_current_user),
+) -> CleanupSelectionResponse:
+    """List every site's scans with cleanup eligibility for the history selector."""
+    site = db.get(MonitoredSite, site_id)
+    if site is None:
+        raise HTTPException(status_code=404, detail=f"MonitoredSite {site_id} not found.")
+
+    scans = db.execute(
+        select(ScanExecution.id, ScanExecution.status)
+        .where(ScanExecution.site_id == site_id)
+        .order_by(desc(ScanExecution.id))
+    ).all()
+    protected_scan_ids = _protected_scan_ids(db, site_id)
+    items: list[CleanupSelectionItem] = []
+    for scan_id, scan_status in scans:
+        reason = None
+        if scan_status == "RUNNING":
+            reason = "Scansione in corso."
+        elif scan_id in protected_scan_ids:
+            reason = "La scansione contiene pagine che rappresentano o hanno rappresentato una baseline."
+        items.append(
+            CleanupSelectionItem(
+                scan_id=scan_id,
+                status=scan_status,
+                selectable=reason is None,
+                reason=reason,
+            )
+        )
+    return CleanupSelectionResponse(site_id=site_id, items=items)
+
+
+@router.post(
+    "/{site_id}/cleanup-history",
+    response_model=CleanupHistoryResponse,
+)
+def cleanup_site_history(
+    site_id: int,
+    payload: CleanupHistoryRequest,
+    db: Session = Depends(get_db),
+    _: AuthenticatedUser = Depends(require_roles(["Admin"])),
+) -> CleanupHistoryResponse:
+    """Atomically delete eligible scan history while preserving baseline-bearing scans."""
+    site = db.get(MonitoredSite, site_id)
+    if site is None:
+        raise HTTPException(status_code=404, detail=f"MonitoredSite {site_id} not found.")
+
+    query = select(ScanExecution).where(ScanExecution.site_id == site_id)
+    if payload.mode == "selected":
+        query = query.where(ScanExecution.id.in_(payload.scan_ids or []))
+    scans = db.execute(
+        query.order_by(ScanExecution.id.asc()).with_for_update()
+    ).scalars().all()
+    if payload.mode == "selected" and len(scans) != len(payload.scan_ids or []):
+        raise HTTPException(
+            status_code=404,
+            detail="Una o più scansioni selezionate non appartengono al sito o non esistono.",
+        )
+
+    protected_scan_ids = _protected_scan_ids(db, site_id)
+    requested_scan_ids = [scan.id for scan in scans]
+    protected_candidate_ids = [
+        scan.id
+        for scan in scans
+        if scan.status != "RUNNING" and scan.id in protected_scan_ids
+    ]
+    protected_page_urls: set[str] = set()
+    if protected_candidate_ids:
+        protected_page_urls = set(
+            db.execute(
+                select(ScanPageResult.page_url)
+                .where(
+                    ScanPageResult.scan_id.in_(protected_candidate_ids),
+                    _baseline_source_predicate(site_id),
+                )
+                .distinct()
+            ).scalars()
+        )
+    skipped_protected = 0
+    skipped_running = 0
+    deleted = 0
+    for scan in scans:
+        if scan.status == "RUNNING":
+            skipped_running += 1
+            continue
+        if scan.id in protected_scan_ids:
+            skipped_protected += 1
+            continue
+        db.delete(scan)
+        deleted += 1
+
+    try:
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("History cleanup failed for site %s.", site_id)
+        raise HTTPException(
+            status_code=500,
+            detail="Impossibile completare la pulizia dello storico.",
+        ) from exc
+
+    return CleanupHistoryResponse(
+        site_id=site_id,
+        mode=payload.mode,
+        requested=len(requested_scan_ids),
+        deleted=deleted,
+        skipped_protected=skipped_protected,
+        skipped_running=skipped_running,
+        protected_pages=len(protected_page_urls),
+    )
+
+
+@router.post(
+    "/{site_id}/delete-baselines",
+    response_model=DeleteBaselinesResponse,
+)
+def delete_site_baselines(
+    site_id: int,
+    db: Session = Depends(get_db),
+    _: AuthenticatedUser = Depends(require_roles(["Admin"])),
+) -> DeleteBaselinesResponse:
+    """Delete the current baseline rows for a site without changing scan history or artifacts."""
+    site = db.get(MonitoredSite, site_id)
+    if site is None:
+        raise HTTPException(status_code=404, detail=f"MonitoredSite {site_id} not found.")
+
+    try:
+        pages_count = int(
+            db.scalar(
+                select(func.count(func.distinct(PageBaseline.page_url))).where(
+                    PageBaseline.site_id == site_id
+                )
+            )
+            or 0
+        )
+        scans_unchanged = int(
+            db.scalar(
+                select(func.count(ScanExecution.id)).where(
+                    ScanExecution.site_id == site_id
+                )
+            )
+            or 0
+        )
+        deletion = db.execute(
+            delete(PageBaseline).where(PageBaseline.site_id == site_id)
+        )
+        deleted_count = int(deletion.rowcount or 0)
+        remaining_baselines = int(
+            db.scalar(
+                select(func.count(PageBaseline.id)).where(
+                    PageBaseline.site_id == site_id
+                )
+            )
+            or 0
+        )
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Baseline deletion failed for site %s.", site_id)
+        raise HTTPException(
+            status_code=500,
+            detail="Impossibile eliminare le baseline del sito.",
+        ) from exc
+
+    return DeleteBaselinesResponse(
+        site_id=site_id,
+        deleted_count=deleted_count,
+        pages_count=pages_count,
+        scans_unchanged=scans_unchanged,
+        remaining_baselines=remaining_baselines,
+    )
+
+
 @router.post("", response_model=SiteResponse, status_code=status.HTTP_201_CREATED)
 def create_site(
     payload: SiteCreate,
@@ -148,6 +376,7 @@ def create_site(
         cron_day_of_week=payload.cron_day_of_week,
         max_pages=payload.max_pages,
         fixed_pages=list(payload.fixed_pages),
+        never_monitor_pages=list(payload.never_monitor_pages),
         notification_list_id=payload.notification_list_id,
         crawl_depth=payload.crawl_depth,
         diff_threshold=payload.diff_threshold,
@@ -199,19 +428,27 @@ def update_site(
     list_id = update_data.get("notification_list_id")
     if list_id is not None and db.get(DistributionList, list_id) is None:
         raise HTTPException(status_code=422, detail="Lista di distribuzione inesistente.")
-    if "root_url" in update_data or "fixed_pages" in update_data:
+    if "root_url" in update_data or "fixed_pages" in update_data or "never_monitor_pages" in update_data:
         if ("root_url" in update_data and update_data["root_url"] is None) or (
             "fixed_pages" in update_data and update_data["fixed_pages"] is None
+        ) or (
+            "never_monitor_pages" in update_data and update_data["never_monitor_pages"] is None
         ):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="URL radice e pagine fisse non possono essere null.",
+                detail="URL radice, pagine fisse e pagine escluse non possono essere null.",
             )
         effective_root_url = update_data.get("root_url", site.root_url)
         candidate_fixed_pages = update_data.get("fixed_pages", site.fixed_pages or [])
+        candidate_never_monitor_pages = update_data.get(
+            "never_monitor_pages", site.never_monitor_pages or []
+        )
         try:
             update_data["fixed_pages"] = normalize_fixed_pages(
                 effective_root_url, candidate_fixed_pages
+            )
+            update_data["never_monitor_pages"] = normalize_never_monitor_pages(
+                effective_root_url, candidate_never_monitor_pages
             )
         except ValueError as exc:
             raise HTTPException(

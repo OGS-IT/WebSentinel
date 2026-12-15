@@ -1,8 +1,44 @@
-# OGS Web Integrity Sentinel (v2.9.3)
+# OGS Web Integrity Sentinel (v2.9.8)
 
 Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale multi-lingua e verifica semantica contestuale tramite LLM per i portali web e le piattaforme operative dell'**OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)**.
 
 ---
+
+## Novità della Versione 2.9.8 (Schema DB v16)
+
+- Nella dashboard, **Scansiona Ora/Elimina baseline**, **Storico/Pulizia storico** e **Modifica/Elimina** sono disposti in tre colonne verticali con larghezza uniforme all'interno di ciascuna colonna.
+- La protezione dalla pulizia dello storico si basa solo sulle righe `ScanPageResult` i cui percorsi degli artefatti coincidono con quelli di una `PageBaseline` attuale dello stesso sito e URL. I flag `is_baseline_created`, `baseline_promoted` e il testo di approvazione manuale, da soli, non proteggono più scansioni storiche non collegate alle baseline correnti.
+- Se le baseline vengono eliminate, tutte le scansioni non `RUNNING` diventano selezionabili. Quando una nuova scansione crea o promuove una baseline, resta protetta solo se i suoi artefatti sono quelli ancora referenziati dalla baseline corrente; i risultati storici non vengono modificati. La selezione e `cleanup-history` condividono lo stesso criterio.
+- Nessuna modifica allo schema DB v16.
+
+## Novità della Versione 2.9.7 (Schema DB v16)
+
+- La dashboard aggiunge **Elimina baseline**, riservato ad Admin, con conferma esplicita e riepilogo del numero di baseline e URL interessati. L'azione elimina solo le righe `PageBaseline` del sito: scansioni, risultati, distribuzioni e file degli artefatti restano invariati. L'operazione è irreversibile; scansioni future possono ricreare le baseline.
+- La cancellazione è disponibile tramite `POST /api/v1/sites/{site_id}/delete-baselines`; restituisce conteggi di righe eliminate, URL distinti, scansioni invariate e baseline residue. La richiesta è idempotente e non richiede una migrazione.
+- I dettagli storici continuano a usare gli snapshot `baseline_*` salvati nei risultati, anche dopo la rimozione delle baseline correnti. Se un sito non ha più righe `PageBaseline`, la pulizia dello storico considera selezionabili tutte le scansioni non `RUNNING`; quando esistono baseline correnti continua a proteggerne le scansioni sorgente.
+- Il pulsante **Pulizia storico** in dashboard e storico condivide font, dimensione e padding.
+
+## Novità della Versione 2.9.6 (Schema DB v16)
+
+- Nello Storico Scansioni, **Pulizia storico** mantiene stile e larghezza del pulsante dashboard ed è attivo solo per Admin quando è selezionata almeno una scansione eliminabile. Selezioni assenti o non più valide non generano richieste.
+- La colonna **PARAMETRI SCANSIONE** riporta i valori distinti registrati in `scan_page_results` per la scansione: lingue (inclusa quella statica), agent e referer. Agent vuoti e `N/D` sono esclusi; un referer vuoto/null conta come una variante **Diretto**, mentre i valori referer non vuoti sono conteggiati distintamente. I valori vengono confrontati dopo trim, mantenendo distinte le differenze di maiuscole/minuscole. Se i risultati o i valori non sono disponibili viene mostrato `N/D`.
+- Nel dettaglio, **Agent random utilizzati** e **Referer random utilizzati** usano gli stessi criteri e conteggiano tutte le pagine e lingue della scansione, non i valori configurati.
+- I riepiloghi vengono aggregati lato server sulla sola pagina di scansioni richiesta; non sono aggiunte colonne o migrazioni e lo schema resta v16.
+
+## Novità della Versione 2.9.5 (Schema DB v16)
+
+- Nella dashboard i pulsanti **Storico/Pulizia storico** e **Modifica/Elimina** hanno larghezza uniforme per colonna. **Pulizia storico** mantiene lo sfondo di **Storico** e il colore del testo di **Elimina**; resta visibile solo ad Admin.
+- La selezione dello storico non dipende dall'esito: sono selezionabili le scansioni `COMPLETED`, `WARNING`, `FAILED` e `CANCELLED` che non sono `RUNNING` e non contengono una riga di risultato sorgente baseline. Sono protette le righe con `is_baseline_created`, `baseline_promoted`, approvazione manuale storica, oppure i path che corrispondono alla baseline corrente per coprire i record legacy.
+- La protezione non si estende a tutte le scansioni che hanno la stessa URL: si conserva la scansione che ha creato/promosso la baseline, senza bloccare le osservazioni successive sulla stessa pagina. La pulizia Admin completa usa lo stesso criterio e comunica scansioni eliminate, mantenute per protezione e saltate perché in corso. I dati e gli artefatti della baseline restano intatti.
+- Il caricamento della selezione è associato al sito e alla richiesta history attiva; risposte obsolete o fallite non lasciano checkbox selezionabili su dati vecchi. Non è richiesta una migrazione: lo schema resta v16.
+
+## Novità della Versione 2.9.4 (Schema DB v16)
+
+- Nei moduli di creazione e modifica sito, `never_monitor_pages` salva URL assolute o percorsi relativi alla root, normalizzati e deduplicati come le pagine fisse. URL esterne o non valide e liste oltre 100 elementi restituiscono errore HTTP 422. L'elenco è opzionale e per default vuoto.
+- Le pagine escluse vengono rimosse dal campionamento casuale prima di applicare `max_pages`. Le pagine fisse mantengono priorità anche se presenti in `never_monitor_pages`; se non rimangono pagine casuali né fisse, la scansione termina senza catture e senza fallback alla root.
+- La pulizia Admin dello storico è disponibile dalla dashboard (tutto lo storico) e dalla vista storico (solo righe selezionate, anche attraverso pagine diverse). Le scansioni `RUNNING` vengono saltate; una scansione che contiene almeno una pagina baseline è saltata per intero. Sono protette le URL presenti in `PageBaseline` o promosse in passato da `ScanPageResult.baseline_promoted`, indipendentemente dalla lingua. I record baseline e gli artefatti su disco non vengono eliminati.
+- `POST /api/v1/sites/{site_id}/cleanup-history` accetta `{"mode":"all"}` oppure `{"mode":"selected","scan_ids":[...]}` ed è riservato ad Admin. La risposta riporta `requested`, `deleted`, `skipped_protected`, `skipped_running` e `protected_pages`. `GET /api/v1/sites/{site_id}/scans/cleanup-selection` fornisce l'idoneità di tutte le scansioni per il selettore multipagina.
+- La migrazione incrementale `v15 → v16` aggiunge `monitored_sites.never_monitor_pages` come JSON non nullo con backfill `[]`; il downgrade `v16 → v15` rimuove la colonna. Le migrazioni usano gli adattamenti esistenti per SQLite, MySQL 8+ e MariaDB 13+.
 
 ## Novità della Versione 2.9.3 (Schema DB v15)
 

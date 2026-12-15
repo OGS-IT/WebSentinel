@@ -58,6 +58,9 @@ class ScanSummaryResponse(BaseModel):
     random_languages_count: int | None = None
     simulated_agents_count: int | None = None
     simulated_referers_count: int | None = None
+    unique_languages_count: int | None = None
+    unique_agents_count: int | None = None
+    unique_referers_count: int | None = None
     simulated_agents: list[dict[str, str]] | None = None
     simulated_referers: list[dict[str, str]] | None = None
     pages_scanned: int

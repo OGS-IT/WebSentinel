@@ -5,7 +5,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import FileResponse, PlainTextResponse, Response
-from sqlalchemy import desc, func, select
+from sqlalchemy import case, desc, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -70,6 +70,70 @@ def list_site_scans(
         .all()
     )
 
+    scan_ids = [scan.id for scan in scans]
+    parameter_counts: dict[int, tuple[int | None, int | None, int | None]] = {}
+    if scan_ids:
+        normalized_language = func.nullif(func.trim(ScanPageResult.language), "")
+        normalized_agent = func.nullif(func.trim(ScanPageResult.simulated_agent), "")
+        normalized_referer = func.nullif(func.trim(ScanPageResult.simulated_referer), "")
+        valid_language = case(
+            (func.upper(normalized_language) == "N/D", None),
+            else_=normalized_language,
+        )
+        valid_agent = case(
+            (
+                or_(
+                    normalized_agent.is_(None),
+                    func.upper(normalized_agent) == "N/D",
+                ),
+                None,
+            ),
+            else_=normalized_agent,
+        )
+        valid_referer = normalized_referer
+        language_token = case(
+            (valid_language.is_(None), None),
+            else_=func.hex(valid_language),
+        )
+        agent_token = case(
+            (valid_agent.is_(None), None),
+            else_=func.hex(valid_agent),
+        )
+        referer_token = case(
+            (valid_referer.is_(None), None),
+            else_=func.hex(valid_referer),
+        )
+        has_direct_referer = func.max(
+            case(
+                (
+                    or_(
+                        ScanPageResult.simulated_referer.is_(None),
+                        func.trim(ScanPageResult.simulated_referer) == "",
+                    ),
+                    1,
+                ),
+                else_=0,
+            )
+        )
+        aggregate_rows = db.execute(
+            select(
+                ScanPageResult.scan_id,
+                func.count(func.distinct(language_token)),
+                func.count(func.distinct(agent_token)),
+                func.count(func.distinct(referer_token)) + has_direct_referer,
+            )
+            .where(ScanPageResult.scan_id.in_(scan_ids))
+            .group_by(ScanPageResult.scan_id)
+        ).all()
+        parameter_counts = {
+            scan_id: (
+                int(language_count) or None,
+                int(agent_count) or None,
+                int(referer_count) or None,
+            )
+            for scan_id, language_count, agent_count, referer_count in aggregate_rows
+        }
+
     return PaginatedScansResponse(
         site_id=site.id,
         site_name=site.name,
@@ -84,6 +148,15 @@ def list_site_scans(
                     "random_languages_count": s.random_languages_count,
                     "simulated_agents_count": s.simulated_agents_count,
                     "simulated_referers_count": s.simulated_referers_count,
+                    "unique_languages_count": parameter_counts.get(
+                        s.id, (None, None, None)
+                    )[0],
+                    "unique_agents_count": parameter_counts.get(
+                        s.id, (None, None, None)
+                    )[1],
+                    "unique_referers_count": parameter_counts.get(
+                        s.id, (None, None, None)
+                    )[2],
                     "has_notification_preview": bool(
                         s.notification_preview_html and s.notification_preview_html.strip()
                     ),

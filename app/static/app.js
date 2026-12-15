@@ -1,5 +1,5 @@
 /**
- * OGS Web Integrity Sentinel (v2.9.3) - Alpine.js SPA Controller
+ * OGS Web Integrity Sentinel (v2.9.8) - Alpine.js SPA Controller
  * Consumes exclusively /api/v1/* endpoints.
  */
 function sentinelApp() {
@@ -43,6 +43,22 @@ function sentinelApp() {
       total: 0,
       items: [],
     },
+    historyCleanupOptions: [],
+    historyCleanupOptionsSiteId: null,
+    selectedHistoryScanIds: [],
+    historyRequestSequence: 0,
+    historyCleanupDialog: {
+      open: false,
+      mode: "all",
+      site: null,
+      scanIds: [],
+      loading: false,
+    },
+    deleteBaselineDialog: {
+      open: false,
+      site: null,
+      loading: false,
+    },
 
     scanDetail: null,
     pageSimulationSummaries: new Map(),
@@ -84,6 +100,7 @@ function sentinelApp() {
       cron_day_of_week: "*",
       max_pages: 15,
       fixed_pages_text: "",
+      never_monitor_pages_text: "",
       notification_list_id: "",
       crawl_depth: 2,
       diff_threshold: 2.0,
@@ -132,6 +149,36 @@ function sentinelApp() {
 
     get activeSitesCount() {
       return this.sites.filter((s) => s.is_active).length;
+    },
+
+    get selectableHistoryScanIds() {
+      return this.historyCleanupOptions
+        .filter((item) => item.selectable)
+        .map((item) => item.scan_id);
+    },
+
+    get allSelectableHistoryScansSelected() {
+      return this.selectableHistoryScanIds.length > 0 &&
+        this.selectableHistoryScanIds.every((scanId) => this.selectedHistoryScanIds.includes(scanId));
+    },
+
+    get someSelectableHistoryScansSelected() {
+      const selectedCount = this.selectableHistoryScanIds.filter(
+        (scanId) => this.selectedHistoryScanIds.includes(scanId)
+      ).length;
+      return selectedCount > 0 && selectedCount < this.selectableHistoryScanIds.length;
+    },
+
+    get hasSelectedHistoryScans() {
+      return this.selectedHistoryScanIds.some((scanId) =>
+        this.isHistoryScanSelectable(scanId)
+      );
+    },
+
+    get historyCleanupPrompt() {
+      return this.historyCleanupDialog.mode === "all"
+        ? "Vuoi veramente eliminare tutto lo storico di scansioni per il Sito corrente?"
+        : "Vuoi veramente eliminare tutto lo storico delle scansioni selezionate per il Sito corrente?";
     },
 
     get filteredSites() {
@@ -285,7 +332,12 @@ function sentinelApp() {
           this.scanHistory = await this.apiFetch(
             `/api/v1/sites/${this.selectedSite.id}/scans?page=${this.scanHistory.page}&page_size=${this.scanHistory.page_size}`
           );
-          this.selectedSite = await this.apiFetch(`/api/v1/sites/${this.selectedSite.id}`);
+          const [site, cleanupSelection] = await Promise.all([
+            this.apiFetch(`/api/v1/sites/${this.selectedSite.id}`),
+            this.apiFetch(`/api/v1/sites/${this.selectedSite.id}/scans/cleanup-selection`),
+          ]);
+          this.selectedSite = site;
+          this.setHistoryCleanupOptions(cleanupSelection.items || []);
           this.syncScanPolling();
           for (const item of this.scanHistory.items) {
             if (item.has_notification_preview) {
@@ -602,6 +654,9 @@ function sentinelApp() {
           cron_day_of_week: site.cron_day_of_week || "*",
           max_pages: Number(site.max_pages ?? 15),
           fixed_pages_text: Array.isArray(site.fixed_pages) ? site.fixed_pages.join("\n") : "",
+          never_monitor_pages_text: Array.isArray(site.never_monitor_pages)
+            ? site.never_monitor_pages.join("\n")
+            : "",
           notification_list_id: site.notification_list_id ? String(site.notification_list_id) : "",
           crawl_depth: Number(site.crawl_depth ?? 2),
           diff_threshold: Number(site.diff_threshold ?? 2.0),
@@ -637,6 +692,9 @@ function sentinelApp() {
               cron_day_of_week: freshSite.cron_day_of_week || "*",
               max_pages: Number(freshSite.max_pages ?? 15),
               fixed_pages_text: Array.isArray(freshSite.fixed_pages) ? freshSite.fixed_pages.join("\n") : "",
+              never_monitor_pages_text: Array.isArray(freshSite.never_monitor_pages)
+                ? freshSite.never_monitor_pages.join("\n")
+                : "",
               notification_list_id: freshSite.notification_list_id ? String(freshSite.notification_list_id) : "",
               crawl_depth: Number(freshSite.crawl_depth ?? 2),
               diff_threshold: Number(freshSite.diff_threshold ?? 2.0),
@@ -673,6 +731,7 @@ function sentinelApp() {
           cron_day_of_week: "*",
           max_pages: 15,
           fixed_pages_text: "",
+          never_monitor_pages_text: "",
           notification_list_id: "",
           crawl_depth: 2,
           diff_threshold: 2.0,
@@ -722,6 +781,10 @@ function sentinelApp() {
           .split(/\r?\n/)
           .map((line) => line.trim())
           .filter((line) => line.length > 0),
+        never_monitor_pages: String(this.siteForm.never_monitor_pages_text || "")
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0),
         notification_list_id: this.siteForm.notification_list_id ? Number(this.siteForm.notification_list_id) : null,
         crawl_depth: Number(this.siteForm.crawl_depth),
         diff_threshold: Number(this.siteForm.diff_threshold),
@@ -761,6 +824,47 @@ function sentinelApp() {
         await this.loadSites();
       } catch (err) {
         this.notify(err.message, "error");
+      }
+    },
+
+    deleteSiteBaselines(site) {
+      if (!this.isAdmin || !site) return;
+      this.deleteBaselineDialog = { open: true, site, loading: false };
+    },
+
+    async confirmDeleteSiteBaselines() {
+      const dialog = this.deleteBaselineDialog;
+      if (!this.isAdmin || !dialog.open || !dialog.site || dialog.loading) return;
+      dialog.loading = true;
+      try {
+        const result = await this.apiFetch(
+          `/api/v1/sites/${dialog.site.id}/delete-baselines`,
+          { method: "POST" }
+        );
+        dialog.open = false;
+        this.notify(
+          `Eliminate ${result.deleted_count} baseline su ${result.pages_count} URL; ` +
+            `${result.scans_unchanged} scansioni mantenute e ${result.remaining_baselines} baseline residue.`,
+          result.deleted_count > 0 ? "success" : "info"
+        );
+
+        await this.loadSites();
+        const updatedSite = this.sites.find((site) => site.id === dialog.site.id) || dialog.site;
+        if (this.selectedSite?.id === dialog.site.id) {
+          this.selectedSite = updatedSite;
+        }
+        if (this.view === "history" && this.selectedSite?.id === dialog.site.id) {
+          await this.openSiteHistory(updatedSite, this.scanHistory.page);
+        } else if (
+          this.view === "scan_detail" &&
+          this.scanDetail?.site_id === dialog.site.id
+        ) {
+          await this.fetchScanDetailData(this.scanDetail.id);
+        }
+      } catch (err) {
+        this.notify(err.message, "error");
+      } finally {
+        this.deleteBaselineDialog.loading = false;
       }
     },
 
@@ -831,20 +935,154 @@ function sentinelApp() {
 
     async openSiteHistory(site, page = 1) {
       this.stopPolling();
+      const requestSequence = ++this.historyRequestSequence;
+      const previousSiteId = this.selectedSite?.id;
       if (site) {
         this.selectedSite = site;
       }
       if (!this.selectedSite) return;
+      if (previousSiteId !== this.selectedSite.id) {
+        this.selectedHistoryScanIds = [];
+        this.historyCleanupOptions = [];
+      }
 
       this.view = "history";
       this.selectedPageResult = null;
+      const requestedSiteId = this.selectedSite.id;
+      this.historyCleanupOptions = [];
+      this.historyCleanupOptionsSiteId = null;
       try {
-        this.scanHistory = await this.apiFetch(
-          `/api/v1/sites/${this.selectedSite.id}/scans?page=${page}&page_size=${this.scanHistory.page_size}`
-        );
+        const [history, cleanupSelection] = await Promise.all([
+          this.apiFetch(
+            `/api/v1/sites/${requestedSiteId}/scans?page=${page}&page_size=${this.scanHistory.page_size}`
+          ),
+          this.apiFetch(`/api/v1/sites/${requestedSiteId}/scans/cleanup-selection`),
+        ]);
+        if (
+          requestSequence !== this.historyRequestSequence ||
+          this.view !== "history" ||
+          this.selectedSite?.id !== requestedSiteId
+        ) {
+          return;
+        }
+        this.scanHistory = history;
+        this.setHistoryCleanupOptions(cleanupSelection.items || [], requestedSiteId);
         this.syncScanPolling();
       } catch (err) {
+        if (requestSequence === this.historyRequestSequence) {
+          this.historyCleanupOptions = [];
+          this.historyCleanupOptionsSiteId = null;
+          this.notify(err.message, "error");
+        }
+      }
+    },
+
+    setHistoryCleanupOptions(options, siteId = this.selectedSite?.id) {
+      this.historyCleanupOptions = Array.isArray(options)
+        ? options
+            .filter(
+              (item) =>
+                item &&
+                Number.isInteger(Number(item.scan_id)) &&
+                Number(item.scan_id) > 0
+            )
+            .map((item) => ({
+              ...item,
+              scan_id: Number(item.scan_id),
+              selectable: item.selectable === true,
+            }))
+        : [];
+      this.historyCleanupOptionsSiteId = siteId ?? null;
+      const selectableIds = new Set(this.selectableHistoryScanIds);
+      this.selectedHistoryScanIds = this.selectedHistoryScanIds.filter(
+        (scanId) => selectableIds.has(scanId)
+      );
+    },
+
+    isHistoryScanSelectable(scanId) {
+      return this.historyCleanupOptionsSiteId === this.selectedSite?.id &&
+        this.historyCleanupOptions.some(
+          (item) => item.scan_id === scanId && item.selectable
+        );
+    },
+
+    historyScanSelectionReason(scanId) {
+      return this.historyCleanupOptions.find((item) => item.scan_id === scanId)?.reason || "";
+    },
+
+    toggleHistoryScan(scanId, checked) {
+      const selected = new Set(this.selectedHistoryScanIds);
+      if (checked && this.isHistoryScanSelectable(scanId)) selected.add(scanId);
+      else selected.delete(scanId);
+      this.selectedHistoryScanIds = [...selected];
+    },
+
+    toggleAllHistoryScans(checked) {
+      this.selectedHistoryScanIds = checked ? [...this.selectableHistoryScanIds] : [];
+    },
+
+    openHistoryCleanup(site, mode) {
+      if (!this.isAdmin || !site) return;
+      const scanIds = mode === "selected"
+        ? this.selectedHistoryScanIds.filter((scanId) =>
+            this.isHistoryScanSelectable(scanId)
+          )
+        : [];
+      if (mode === "selected" && scanIds.length === 0) {
+        this.notify("Seleziona almeno una scansione da pulire.", "info");
+        return;
+      }
+      this.historyCleanupDialog = {
+        open: true,
+        mode,
+        site,
+        scanIds,
+        loading: false,
+      };
+    },
+
+    async confirmHistoryCleanup() {
+      const dialog = this.historyCleanupDialog;
+      if (!this.isAdmin || !dialog.open || !dialog.site || dialog.loading) return;
+      dialog.loading = true;
+      try {
+        const result = await this.apiFetch(
+          `/api/v1/sites/${dialog.site.id}/cleanup-history`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              mode: dialog.mode,
+              ...(dialog.mode === "selected" ? { scan_ids: dialog.scanIds } : {}),
+            }),
+          }
+        );
+        this.historyCleanupDialog.open = false;
+        this.notify(
+          `Pulizia completata: ${result.deleted} scansioni eliminate, ` +
+            `${result.protected_pages} pagine protette, ${result.skipped_protected} scansioni ` +
+            `mantenute per protezione e ${result.skipped_running} in corso saltate.`,
+          result.deleted > 0 ? "success" : "info"
+        );
+        if (dialog.mode === "selected") {
+          const removedIds = new Set(dialog.scanIds);
+          this.selectedHistoryScanIds = this.selectedHistoryScanIds.filter(
+            (scanId) => !removedIds.has(scanId)
+          );
+        }
+        await this.loadSites();
+        if (this.view === "history" && this.selectedSite?.id === dialog.site.id) {
+          this.selectedSite = this.sites.find((item) => item.id === dialog.site.id) || dialog.site;
+          const remainingTotal = Math.max(0, this.scanHistory.total - result.deleted);
+          const lastPage = Math.max(
+            1,
+            Math.ceil(remainingTotal / this.scanHistory.page_size)
+          );
+          await this.openSiteHistory(this.selectedSite, Math.min(this.scanHistory.page, lastPage));
+        }
+      } catch (err) {
         this.notify(err.message, "error");
+      } finally {
+        this.historyCleanupDialog.loading = false;
       }
     },
 
@@ -1018,6 +1256,40 @@ function sentinelApp() {
         Number.isInteger(Number(configuredCount)) && Number(configuredCount) >= 0
         ? Number(configuredCount)
         : "N/D";
+    },
+
+    scanUniqueParameterCount(scan, field, includeDirect = false) {
+      const pageResults = scan?.page_results;
+      if (!Array.isArray(pageResults) || pageResults.length === 0) return "N/D";
+
+      const uniqueValues = new Set();
+      let hasDirectValue = false;
+      for (const result of pageResults) {
+        const value = result?.[field];
+        if (value === null || value === undefined) {
+          if (includeDirect) hasDirectValue = true;
+          continue;
+        }
+        if (typeof value !== "string") continue;
+        const normalized = value.trim();
+        const isUnknownAgent = !includeDirect && normalized.toUpperCase() === "N/D";
+        if (!normalized || isUnknownAgent) {
+          if (!normalized && includeDirect) hasDirectValue = true;
+          continue;
+        }
+        uniqueValues.add(normalized);
+      }
+
+      const count = uniqueValues.size + (hasDirectValue ? 1 : 0);
+      return count > 0 ? count : "N/D";
+    },
+
+    scanUniqueAgentCount(scan) {
+      return this.scanUniqueParameterCount(scan, "simulated_agent");
+    },
+
+    scanUniqueRefererCount(scan) {
+      return this.scanUniqueParameterCount(scan, "simulated_referer", true);
     },
 
     scanRandomLanguagesPreview(scan, maxN = 5) {
