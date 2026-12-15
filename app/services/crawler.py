@@ -194,6 +194,17 @@ def is_valid_internal_url(candidate_url: str, root_host: str) -> bool:
 
 def normalize_fixed_pages(root_url: str, raw_pages: list[str] | None) -> list[str]:
     """Normalize and deduplicate fixed pages belonging to the site's host."""
+    return _normalize_site_pages(root_url, raw_pages, "Pagina fissa")
+
+
+def normalize_never_monitor_pages(root_url: str, raw_pages: list[str] | None) -> list[str]:
+    """Normalize and deduplicate pages excluded from random monitoring."""
+    return _normalize_site_pages(root_url, raw_pages, "Pagina da non monitorare")
+
+
+def _normalize_site_pages(
+    root_url: str, raw_pages: list[str] | None, label: str
+) -> list[str]:
     normalized_root = normalize_url(root_url)
     root_host = urlparse(normalized_root).netloc.lower()
     pages: list[str] = []
@@ -205,7 +216,7 @@ def normalize_fixed_pages(root_url: str, raw_pages: list[str] | None) -> list[st
         url = urljoin(f"{normalized_root.rstrip('/')}/", item)
         normalized = normalize_url(url)
         if not is_valid_internal_url(normalized, root_host):
-            raise ValueError(f"Pagina fissa non valida o esterna al sito: {item}")
+            raise ValueError(f"{label} non valida o esterna al sito: {item}")
         if normalized not in seen:
             seen.add(normalized)
             pages.append(normalized)
@@ -341,14 +352,16 @@ async def discover_site_pages(
     reference_language: str = DEFAULT_STATIC_LANGUAGE,
     should_stop: Callable[[], bool] | None = None,
     fixed_pages: list[str] | None = None,
+    never_monitor_pages: list[str] | None = None,
 ) -> list[str]:
     """Return fixed pages followed by a random sample of discovered internal pages."""
     normalized_root = normalize_url(root_url)
     root_host = urlparse(normalized_root).netloc.lower()
     normalized_fixed = normalize_fixed_pages(root_url, fixed_pages)
     fixed_set = set(normalized_fixed)
+    never_monitor_set = set(normalize_never_monitor_pages(root_url, never_monitor_pages))
     if max_pages <= 0:
-        return normalized_fixed or [normalized_root]
+        return normalized_fixed
 
     candidate_limit = max(max_pages * 5, max_pages + len(fixed_set) + 25)
     ref_lang = (
@@ -430,10 +443,14 @@ async def discover_site_pages(
         await page.close()
         await context.close()
 
-    random_pool = [url for url in ordered_pages if url not in fixed_set]
+    random_pool = [
+        url
+        for url in ordered_pages
+        if url not in fixed_set and url not in never_monitor_set
+    ]
     sample_count = min(max_pages, len(random_pool))
     sampled_random = random.sample(random_pool, sample_count) if sample_count else []
-    return [*normalized_fixed, *sampled_random] or [normalized_root]
+    return [*normalized_fixed, *sampled_random]
 
 
 async def capture_page_for_language(
@@ -537,6 +554,7 @@ async def crawl_site(
     simulated_referers_count: int,
     should_stop: Callable[[], bool] | None = None,
     fixed_pages: list[str] | None = None,
+    never_monitor_pages: list[str] | None = None,
 ) -> list[CrawledPageArtifact]:
     """Discover pages and independently select the shared simulation set for each page."""
     results: list[CrawledPageArtifact] = []
@@ -557,10 +575,8 @@ async def crawl_site(
                 reference_language=ref_lang,
                 should_stop=should_stop,
                 fixed_pages=fixed_pages,
+                never_monitor_pages=never_monitor_pages,
             )
-            if not discovered_pages:
-                if should_stop is None or not should_stop():
-                    discovered_pages = [normalize_url(root_url)]
 
             for page_index, page_url in enumerate(discovered_pages, start=1):
                 if should_stop is not None and should_stop():
