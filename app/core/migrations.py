@@ -17,7 +17,7 @@ from app.models.domain import DistributionList, SchemaVersion, utcnow
 
 logger = logging.getLogger(__name__)
 
-TARGET_SCHEMA_VERSION: int = 15
+TARGET_SCHEMA_VERSION: int = 16
 BASELINE_V1_DESCRIPTION: str = "Baseline v1.0.0 schema"
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -702,6 +702,31 @@ def _downgrade_v15_to_v14(conn: Connection, inspector: Inspector) -> None:
         drop_column(conn, "scan_page_results", column)
 
 
+def _upgrade_v15_to_v16(conn: Connection, inspector: Inspector) -> None:
+    _ = inspector
+    add_column(
+        conn,
+        "monitored_sites",
+        "never_monitor_pages",
+        "JSON NULL",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )
+    if table_exists(conn, "monitored_sites"):
+        conn.execute(
+            text(
+                "UPDATE monitored_sites SET never_monitor_pages = '[]' "
+                "WHERE never_monitor_pages IS NULL"
+            )
+        )
+        if conn.dialect.name in {"mysql", "mariadb"}:
+            modify_column(conn, "monitored_sites", "never_monitor_pages", "JSON NOT NULL")
+
+
+def _downgrade_v16_to_v15(conn: Connection, inspector: Inspector) -> None:
+    _ = inspector
+    drop_column(conn, "monitored_sites", "never_monitor_pages")
+
+
 MIGRATIONS: list[MigrationRevision] = [
     MigrationRevision(
         version=2,
@@ -786,6 +811,12 @@ MIGRATIONS: list[MigrationRevision] = [
         description="Snapshot comparison baselines and persist complete notification previews",
         upgrade=_upgrade_v14_to_v15,
         downgrade=_downgrade_v15_to_v14,
+    ),
+    MigrationRevision(
+        version=16,
+        description="Add never_monitor_pages JSON list to monitored_sites",
+        upgrade=_upgrade_v15_to_v16,
+        downgrade=_downgrade_v16_to_v15,
     ),
 ]
 

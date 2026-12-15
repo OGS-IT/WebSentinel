@@ -1,0 +1,14 @@
+{
+  "name": "ogs-web-integrity-sentinel-assets",
+  "private": true,
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build:css": "tailwindcss --config tailwind.config.js --input app/static/src/tailwind.css --output app/static/tailwind.css --minify",
+    "watch:css": "tailwindcss --config tailwind.config.js --input app/static/src/tailwind.css --output app/static/tailwind.css --watch"
+  },
+  "devDependencies": {
+    "tailwindcss": "3.4.17"
+  }
+}

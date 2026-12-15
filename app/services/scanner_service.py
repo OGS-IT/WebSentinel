@@ -240,6 +240,7 @@ async def execute_scan_background(scan_id: int) -> None:
             ),
             should_stop=lambda: is_scan_cancellation_requested(db, scan.id),
             fixed_pages=list(site.fixed_pages or []),
+            never_monitor_pages=list(site.never_monitor_pages or []),
         )
         if await cancel_if_requested():
             return

@@ -103,6 +103,7 @@ class MonitoredSite(Base):
     cron_day_of_week: Mapped[str] = mapped_column(String(64), nullable=False, default="*")
     max_pages: Mapped[int] = mapped_column(Integer, default=15, nullable=False)
     fixed_pages: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    never_monitor_pages: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     notification_list_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("distribution_lists.id", ondelete="RESTRICT"),
         nullable=True, index=True,

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>OGS Web Integrity Sentinel</title>
-  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="/static/tailwind.css?v=2.9.9" />
   <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.3/dist/cdn.min.js"></script>
   <style>
     [x-cloak] { display: none !important; }
@@ -306,15 +306,25 @@
                       </td>
 
                       <td class="px-6 py-4 whitespace-nowrap text-right text-xs font-medium align-top">
-                        <div class="inline-flex items-center justify-end gap-2">
-                          <button
-                            x-show="canManage && site.last_scan_status !== 'RUNNING'"
-                            @click="triggerScan(site)"
-                            :disabled="triggeringSiteId === site.id"
-                            class="px-2.5 py-1.5 rounded-md bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200 font-semibold transition disabled:opacity-50"
-                          >
-                            <span x-text="triggeringSiteId === site.id ? 'Avvio...' : 'Scansiona Ora'"></span>
-                          </button>
+                        <div class="inline-flex items-start justify-end gap-2">
+                          <div class="flex flex-col items-end gap-2">
+                            <button
+                              x-show="canManage && site.last_scan_status !== 'RUNNING'"
+                              @click="triggerScan(site)"
+                              :disabled="triggeringSiteId === site.id"
+                              class="w-32 px-2.5 py-1.5 rounded-md bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200 font-semibold transition disabled:opacity-50"
+                            >
+                              <span x-text="triggeringSiteId === site.id ? 'Avvio...' : 'Scansiona Ora'"></span>
+                            </button>
+                            <button
+                              x-show="isAdmin"
+                              @click="deleteSiteBaselines(site)"
+                              :disabled="deleteBaselineDialog.loading && deleteBaselineDialog.site?.id === site.id"
+                              class="w-32 px-2.5 py-1.5 rounded-md bg-sky-50 hover:bg-sky-100 text-rose-600 border border-sky-200 text-xs font-semibold transition disabled:opacity-50"
+                            >
+                              Elimina baseline
+                            </button>
+                          </div>
                           <button
                             x-show="canManage && site.last_scan_status === 'RUNNING'"
                             @click="stopSiteScan(site)"
@@ -324,28 +334,38 @@
                             <span x-text="stoppingSiteId === site.id ? 'Interruzione...' : 'Interrompi'"></span>
                           </button>
 
-                          <button
-                            @click="openSiteHistory(site)"
-                            class="px-2.5 py-1.5 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 transition"
-                          >
-                            Storico
-                          </button>
+                          <div class="flex flex-col items-end gap-2">
+                            <button
+                              @click="openSiteHistory(site)"
+                              class="w-32 px-2.5 py-1.5 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-center transition"
+                            >
+                              Storico
+                            </button>
+                            <button
+                              x-show="isAdmin"
+                              @click="openHistoryCleanup(site, 'all')"
+                              class="w-32 px-2.5 py-1.5 rounded-md bg-slate-100 hover:bg-slate-200 text-rose-600 border border-slate-200 text-xs font-semibold text-center transition"
+                            >
+                              Pulizia storico
+                            </button>
+                          </div>
 
-                          <button
-                            x-show="canManage"
-                            @click="openSiteModal(site)"
-                            class="px-2.5 py-1.5 rounded-md bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 transition"
-                          >
-                            Modifica
-                          </button>
-
-                          <button
-                            x-show="isAdmin"
-                            @click="deleteSite(site)"
-                            class="px-2.5 py-1.5 rounded-md bg-white hover:bg-rose-50 text-rose-600 border border-slate-200 hover:border-rose-200 transition"
-                          >
-                            Elimina
-                          </button>
+                          <div class="flex flex-col items-end gap-2">
+                            <button
+                              x-show="canManage"
+                              @click="openSiteModal(site)"
+                              class="w-24 px-2.5 py-1.5 rounded-md bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 text-center transition"
+                            >
+                              Modifica
+                            </button>
+                            <button
+                              x-show="isAdmin"
+                              @click="deleteSite(site)"
+                              class="w-24 px-2.5 py-1.5 rounded-md bg-white hover:bg-rose-50 text-rose-600 border border-slate-200 hover:border-rose-200 text-center transition"
+                            >
+                              Elimina
+                            </button>
+                          </div>
                         </div>
                       </td>
                     </tr>
@@ -365,7 +385,7 @@
               <h2 class="text-lg font-semibold text-slate-900" x-text="'Storico Scansioni — ' + (selectedSite?.name || '')"></h2>
               <p class="text-xs text-slate-500 font-mono mt-0.5" x-text="selectedSite?.root_url"></p>
             </div>
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center justify-end gap-2">
               <button
                 @click="goDashboard()"
                 class="px-3.5 py-2 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50"
@@ -387,6 +407,16 @@
               >
                 <span x-text="stoppingSiteId === selectedSite?.id ? 'Interruzione...' : 'Interrompi'"></span>
               </button>
+              <button
+                x-show="isAdmin && selectedSite"
+                @click="openHistoryCleanup(selectedSite, 'selected')"
+                :disabled="!hasSelectedHistoryScans"
+                :title="hasSelectedHistoryScans ? 'Elimina le scansioni selezionate' : 'Seleziona almeno una scansione eliminabile'"
+                :aria-label="hasSelectedHistoryScans ? 'Pulizia storico delle scansioni selezionate' : 'Seleziona almeno una scansione eliminabile per la pulizia'"
+                class="w-32 px-2.5 py-1.5 rounded-md bg-slate-100 hover:bg-slate-200 text-rose-600 border border-slate-200 text-xs font-semibold text-center transition disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                Pulizia storico
+              </button>
             </div>
           </div>
 
@@ -395,10 +425,22 @@
               <table class="min-w-full divide-y divide-slate-200 text-sm">
                 <thead class="bg-slate-50 text-xs font-semibold uppercase tracking-wider text-slate-500">
                   <tr>
+                    <th class="px-6 py-3 text-center">
+                      <input
+                        x-show="isAdmin"
+                        type="checkbox"
+                        aria-label="Seleziona tutte le scansioni eliminabili"
+                        :checked="allSelectableHistoryScansSelected"
+                        :disabled="selectableHistoryScanIds.length === 0"
+                        x-effect="$el.indeterminate = someSelectableHistoryScansSelected"
+                        @change="toggleAllHistoryScans($event.target.checked)"
+                        class="rounded border-slate-300 text-sky-600 focus:ring-sky-500 disabled:opacity-40"
+                      />
+                    </th>
                     <th class="px-6 py-3 text-left">ID</th>
                     <th class="px-6 py-3 text-left">Esito</th>
                     <th class="px-6 py-3 text-left">Trigger</th>
-                    <th class="px-6 py-3 text-left">N. PARAMETRI CASUALI</th>
+                    <th class="px-6 py-3 text-left">PARAMETRI SCANSIONE</th>
                     <th class="px-6 py-3 text-left">Pagine</th>
                     <th class="px-6 py-3 text-left">Avvio</th>
                     <th class="px-6 py-3 text-left">Durata</th>
@@ -408,7 +450,7 @@
                 <tbody class="divide-y divide-slate-200 bg-white">
                   <template x-if="scanHistory.items.length === 0">
                     <tr>
-                      <td colspan="8" class="px-6 py-10 text-center text-sm text-slate-500">
+                      <td colspan="9" class="px-6 py-10 text-center text-sm text-slate-500">
                         Nessuna scansione registrata per questo sito.
                       </td>
                     </tr>
@@ -416,6 +458,18 @@
 
                   <template x-for="item in scanHistory.items" :key="item.id">
                     <tr class="hover:bg-slate-50 cursor-pointer transition" @click="openScanDetail(item.id, selectedSite)">
+                      <td class="px-6 py-4 text-center" @click.stop>
+                        <input
+                          x-show="isAdmin"
+                          type="checkbox"
+                          :checked="selectedHistoryScanIds.includes(item.id)"
+                          :disabled="!isHistoryScanSelectable(item.id)"
+                          :title="historyScanSelectionReason(item.id)"
+                          :aria-label="'Seleziona scansione #' + item.id"
+                          @change="toggleHistoryScan(item.id, $event.target.checked)"
+                          class="rounded border-slate-300 text-sky-600 focus:ring-sky-500 disabled:opacity-40"
+                        />
+                      </td>
                       <td class="px-6 py-4 whitespace-nowrap font-mono text-xs font-semibold text-slate-700" x-text="'#' + item.id"></td>
                       <td class="px-6 py-4 whitespace-nowrap">
                         <span
@@ -426,9 +480,9 @@
                       </td>
                       <td class="px-6 py-4 whitespace-nowrap text-xs text-slate-600 uppercase font-medium" x-text="item.triggered_by"></td>
                       <td class="px-6 py-4 whitespace-nowrap text-xs text-slate-600">
-                        <div>Lingua: <span x-text="scanRandomLanguageCount(item)"></span></div>
-                        <div>Agent: <span x-text="item.simulated_agents_count ?? 'N/D'"></span></div>
-                        <div>Referer: <span x-text="item.simulated_referers_count ?? 'N/D'"></span></div>
+                        <div>Lingue: <span x-text="item.unique_languages_count ?? 'N/D'"></span></div>
+                        <div>Agent: <span x-text="item.unique_agents_count ?? 'N/D'"></span></div>
+                        <div>Referer: <span x-text="item.unique_referers_count ?? 'N/D'"></span></div>
                       </td>
                       <td class="px-6 py-4 whitespace-nowrap text-xs font-semibold text-slate-700" x-text="item.pages_scanned"></td>
                       <td class="px-6 py-4 whitespace-nowrap text-xs text-slate-600" x-text="formatDateTime(item.started_at)"></td>
@@ -495,8 +549,8 @@
                   </span>
                 </div>
                 <p class="text-xs text-slate-500 mt-1">
-                  Agent configurati per pagina: <strong x-text="scanDetail?.simulated_agents_count ?? 'N/D'"></strong>
-                  · Referer configurati per pagina: <strong x-text="scanDetail?.simulated_referers_count ?? 'N/D'"></strong>
+                  Agent random utilizzati: <strong x-text="scanUniqueAgentCount(scanDetail)"></strong>
+                  · Referer random utilizzati: <strong x-text="scanUniqueRefererCount(scanDetail)"></strong>
                 </p>
               </div>
 
@@ -912,6 +966,91 @@
     </section>
   </div>
 
+  <div
+    x-show="historyCleanupDialog.open"
+    x-cloak
+    class="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+    @click.self="!historyCleanupDialog.loading && (historyCleanupDialog.open = false)"
+    @keydown.escape.window="!historyCleanupDialog.loading && (historyCleanupDialog.open = false)"
+  >
+    <section
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="history-cleanup-title"
+      class="bg-white rounded-xl border border-slate-200 shadow-xl max-w-lg w-full"
+      @click.stop
+    >
+      <div class="px-6 py-4 border-b border-slate-200">
+        <h2 id="history-cleanup-title" class="text-base font-semibold text-slate-900">Conferma pulizia storico</h2>
+      </div>
+      <div class="px-6 py-5 space-y-3 text-sm text-slate-700">
+        <p x-text="historyCleanupPrompt"></p>
+        <p x-show="historyCleanupDialog.mode === 'selected'" class="text-xs text-slate-500" x-text="'Scansioni selezionate: ' + historyCleanupDialog.scanIds.length"></p>
+        <p class="text-xs text-slate-500">Nota: non verranno comunque eliminate le pagine che rappresentano o hanno rappresentato una baseline di riferimento.</p>
+      </div>
+      <div class="px-6 py-4 border-t border-slate-200 flex items-center justify-end gap-2">
+        <button
+          type="button"
+          @click="historyCleanupDialog.open = false"
+          :disabled="historyCleanupDialog.loading"
+          class="px-4 py-2 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+        >
+          Annulla
+        </button>
+        <button
+          type="button"
+          @click="confirmHistoryCleanup()"
+          :disabled="historyCleanupDialog.loading"
+          class="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold shadow-sm disabled:opacity-50"
+        >
+          <span x-text="historyCleanupDialog.loading ? 'Pulizia...' : 'Conferma'"></span>
+        </button>
+      </div>
+    </section>
+  </div>
+
+  <div
+    x-show="isAdmin && deleteBaselineDialog.open"
+    x-cloak
+    class="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+    @click.self="!deleteBaselineDialog.loading && (deleteBaselineDialog.open = false)"
+    @keydown.escape.window="!deleteBaselineDialog.loading && (deleteBaselineDialog.open = false)"
+  >
+    <section
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="delete-baselines-title"
+      class="bg-white rounded-xl border border-slate-200 shadow-xl max-w-lg w-full"
+      @click.stop
+    >
+      <div class="px-6 py-4 border-b border-slate-200">
+        <h2 id="delete-baselines-title" class="text-base font-semibold text-slate-900">Conferma eliminazione baseline</h2>
+      </div>
+      <div class="px-6 py-5 space-y-3 text-sm text-slate-700">
+        <p>Vuoi eliminare tutte le baseline di questo sito? Lo storico delle scansioni resta salvato.</p>
+        <p class="text-xs text-rose-700">Azione irreversibile. Le nuove scansioni potranno ricreare le baseline.</p>
+      </div>
+      <div class="px-6 py-4 border-t border-slate-200 flex items-center justify-end gap-2">
+        <button
+          type="button"
+          @click="deleteBaselineDialog.open = false"
+          :disabled="deleteBaselineDialog.loading"
+          class="px-4 py-2 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+        >
+          Annulla
+        </button>
+        <button
+          type="button"
+          @click="confirmDeleteSiteBaselines()"
+          :disabled="deleteBaselineDialog.loading"
+          class="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold shadow-sm disabled:opacity-50"
+        >
+          <span x-text="deleteBaselineDialog.loading ? 'Eliminazione...' : 'Conferma'"></span>
+        </button>
+      </div>
+    </section>
+  </div>
+
   <!-- ===================================================================== -->
   <!-- MODALE AGGIUNGI / MODIFICA SITO                                       -->
   <!-- ===================================================================== -->
@@ -974,6 +1113,20 @@
           <p class="mt-1 text-[11px] text-slate-400 flex justify-between">
             <span>Queste pagine vengono sempre verificate a ogni scansione in aggiunta alle N pagine randomiche.</span>
             <span x-text="parsedFixedPagesCount + ' pagine fisse'"></span>
+          </p>
+        </div>
+
+        <div>
+          <label for="site_never_monitor_pages" class="block text-xs font-semibold text-slate-700 mb-1">Pagine da non monitorare (una URL o percorso per riga)</label>
+          <textarea
+            id="site_never_monitor_pages"
+            rows="3"
+            x-model="siteForm.never_monitor_pages_text"
+            placeholder="/it/area-riservata&#10;/it/ricerca"
+            class="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono leading-relaxed focus:border-sky-500 focus:outline-none"
+          ></textarea>
+          <p class="mt-1 text-[11px] text-slate-400">
+            Queste pagine sono escluse dal campionamento casuale. Le pagine indicate anche tra le fisse restano monitorate.
           </p>
         </div>
 
@@ -1237,6 +1390,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=2.9.3"></script>
+  <script src="/static/app.js?v=2.9.9"></script>
 </body>
 </html>
