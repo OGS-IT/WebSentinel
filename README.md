@@ -1,8 +1,13 @@
-# OGS Web Integrity Sentinel (v2.9.9)
+# OGS Web Integrity Sentinel (v2.9.10)
 
 Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale multi-lingua e verifica semantica contestuale tramite LLM per i portali web e le piattaforme operative dell'**OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)**.
 
 ---
+
+## Novità della Versione 2.9.10 (Schema DB v16)
+
+- Durante una scansione RUNNING la dashboard nasconde Elimina baseline, Pulizia storico ed Elimina; alla conclusione riappaiono per gli amministratori. Le azioni mantengono `x-show`, come gli altri pulsanti.
+- Anche nella vista storico la pulizia è nascosta durante una scansione RUNNING. Lo stato usa l'ultima scansione del sito e le scansioni RUNNING già note nello storico, aggiornate dal polling.
 
 ## Novità della Versione 2.9.9 (Schema DB v16)
 

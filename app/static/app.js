@@ -1,5 +1,5 @@
 /**
- * OGS Web Integrity Sentinel (v2.9.9) - Alpine.js SPA Controller
+ * OGS Web Integrity Sentinel (v2.9.10) - Alpine.js SPA Controller
  * Consumes exclusively /api/v1/* endpoints.
  */
 function sentinelApp() {
@@ -123,14 +123,18 @@ function sentinelApp() {
       return this.openSiteModal(null);
     },
 
-    get isSelectedSiteRunning() {
+    isSiteRunning(site) {
       return Boolean(
-        this.selectedSite &&
-        (this.selectedSite.last_scan_status === "RUNNING" ||
+        site &&
+        (site.last_scan_status === "RUNNING" ||
           this.scanHistory.items.some(
-            (item) => item.site_id === this.selectedSite.id && item.status === "RUNNING"
+            (item) => item.site_id === site.id && item.status === "RUNNING"
           ))
       );
+    },
+
+    get isSelectedSiteRunning() {
+      return this.isSiteRunning(this.selectedSite);
     },
 
     get canApproveSelectedBaseline() {
@@ -311,7 +315,7 @@ function sentinelApp() {
 
     syncScanPolling() {
       const shouldPoll =
-        (this.view === "dashboard" && this.sites.some((site) => site.last_scan_status === "RUNNING")) ||
+        (this.view === "dashboard" && this.sites.some((site) => this.isSiteRunning(site))) ||
         (this.view === "history" && this.isSelectedSiteRunning);
       if (!shouldPoll) {
         this.stopPolling();
@@ -464,6 +468,23 @@ function sentinelApp() {
         const previous = new Map(this.sites.map((site) => [site.id, site]));
         this.sites = await this.apiFetch("/api/v1/sites");
         this.syncScanPolling();
+        const history = this.scanHistory;
+        if (this.view === "dashboard" &&
+            this.sites.some((site) => site.id === history.site_id) &&
+            history.items.some((item) => item.status === "RUNNING")) {
+          const site = this.sites.find((item) => item.id === history.site_id);
+          const items = await Promise.all(history.items.map(async (item) => {
+            if (item.site_id !== site.id || item.status !== "RUNNING") return item;
+            const scan = item.id === site.last_scan_id
+              ? { status: site.last_scan_status }
+              : await this.apiFetch(`/api/v1/scans/${item.id}`);
+            return { ...item, status: scan.status };
+          }));
+          if (this.view === "dashboard" && this.scanHistory === history) {
+            this.scanHistory = { ...history, items };
+            this.syncScanPolling();
+          }
+        }
         for (const site of this.sites) {
           const old = previous.get(site.id);
           if (old && site.last_scan_has_notification_preview &&

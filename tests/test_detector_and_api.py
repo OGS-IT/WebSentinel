@@ -183,7 +183,7 @@ def test_help_readme_is_available_to_authenticated_users(
 ) -> None:
     response = client.get("/api/v1/help/readme")
     assert response.status_code == 200
-    assert response.json()["content"].startswith("# OGS Web Integrity Sentinel (v2.9.9)")
+    assert response.json()["content"].startswith("# OGS Web Integrity Sentinel (v2.9.10)")
 
     _set_signed_session_cookie(
         client,
@@ -2630,14 +2630,14 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
     test_settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Health check includes version 2.9.9
+    # Health check includes version 2.9.10
     health_resp = client.get("/health")
     assert health_resp.status_code == 200
-    assert health_resp.json()["version"] == "2.9.9"
+    assert health_resp.json()["version"] == "2.9.10"
 
     index_resp = client.get("/")
     assert index_resp.status_code == 200
-    assert "/static/app.js?v=2.9.9" in index_resp.text
+    assert "/static/app.js?v=2.9.10" in index_resp.text
 
     # GET /api/v1/sites/languages returns full catalog (must not collide with /{site_id})
     langs_resp = client.get("/api/v1/sites/languages")
@@ -3548,7 +3548,7 @@ def test_notification_preview_markup_and_site_field_order(client: TestClient) ->
     soup = BeautifulSoup(page_response.text, "html.parser")
     assert soup.find(
         "link",
-        attrs={"rel": "stylesheet", "href": "/static/tailwind.css?v=2.9.9"},
+        attrs={"rel": "stylesheet", "href": "/static/tailwind.css?v=2.9.10"},
     ) is not None
     assert "cdn.tailwindcss.com" not in page_response.text
     tailwind_response = client.get("/static/tailwind.css")
@@ -3665,7 +3665,12 @@ def test_notification_preview_markup_and_site_field_order(client: TestClient) ->
     delete_button = soup.find("button", attrs={"@click": "deleteSite(site)"})
     assert history_button is not None and cleanup_dashboard_button is not None
     assert scan_button is not None and delete_baselines_button is not None
-    assert delete_baselines_button.get("x-show") == "isAdmin"
+    assert delete_baselines_button.get("x-show") == "isAdmin && !isSiteRunning(site)"
+    assert cleanup_dashboard_button.get("x-show") == "isAdmin && !isSiteRunning(site)"
+    assert delete_button is not None and delete_button.get("x-show") == "isAdmin && !isSiteRunning(site)"
+    assert scan_button.get("x-show") == "canManage && !isSiteRunning(site)"
+    stop_button = soup.find("button", attrs={"@click": "stopSiteScan(site)"})
+    assert stop_button is not None and stop_button.get("x-show") == "canManage && isSiteRunning(site)"
     assert delete_baselines_button.get("class") is not None
     assert "w-32" in scan_button["class"] and "w-32" in delete_baselines_button["class"]
     assert scan_button.parent is delete_baselines_button.parent
@@ -3688,6 +3693,7 @@ def test_notification_preview_markup_and_site_field_order(client: TestClient) ->
         "button", attrs={"@click": "openHistoryCleanup(selectedSite, 'selected')"}
     )
     assert history_cleanup_button is not None
+    assert history_cleanup_button.get("x-show") == "isAdmin && selectedSite && !isSelectedSiteRunning"
     assert "Pulizia storico" in str(history_cleanup_button)
     assert history_cleanup_button.get(":disabled") == "!hasSelectedHistoryScans"
     assert "Seleziona almeno una scansione eliminabile" in history_cleanup_button.get(":title")
@@ -3758,6 +3764,114 @@ def test_notification_preview_markup_and_site_field_order(client: TestClient) ->
     assert iframe is not None and iframe.has_attr("sandbox") and iframe["sandbox"] in ("", [])
     assert iframe.get(":srcdoc") == "emailPreview.html_body"
     assert modal.find("template", attrs={"x-if": "!emailPreview || !emailPreview.html_body"})
+
+
+def test_site_action_visibility_and_history_running_refresh(client: TestClient) -> None:
+    soup = BeautifulSoup(client.get("/").text, "html.parser")
+    actions = {
+        "scan": "triggerScan(site)",
+        "stop": "stopSiteScan(site)",
+        "baseline": "deleteSiteBaselines(site)",
+        "cleanup": "openHistoryCleanup(site, 'all')",
+        "delete": "deleteSite(site)",
+        "history_cleanup": "openHistoryCleanup(selectedSite, 'selected')",
+    }
+    expressions = {}
+    for name, action in actions.items():
+        button = soup.find("button", attrs={"@click": action})
+        assert button is not None
+        expressions[name] = button.get("x-show")
+        assert expressions[name]
+
+    with sync_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Browser Chromium di Playwright non installato")
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_page()
+            page.add_script_tag(path=str(Path(__file__).resolve().parents[1] / "app" / "static" / "app.js"))
+            result = page.evaluate("""async expressions => {
+                const app = sentinelApp();
+                const site = {id: 1, last_scan_id: 10, last_scan_status: 'RUNNING'};
+                app.selectedSite = site;
+                const evaluate = expression =>
+                    Boolean(Function('site', `with (this) { return ${expression}; }`).call(app, site));
+                const visibility = () => Object.fromEntries(
+                    Object.entries(expressions).map(([name, expression]) => [name, evaluate(expression)])
+                );
+                app.user = {roles: ['Admin']};
+                const runningAdmin = visibility();
+                const finishedAdmin = {};
+                for (const status of ['COMPLETED', 'FAILED', 'CANCELLED']) {
+                    site.last_scan_status = status;
+                    finishedAdmin[status] = visibility();
+                }
+                app.user = {roles: ['Operator']};
+                const finishedOperator = visibility();
+                site.last_scan_status = 'RUNNING';
+                const runningOperator = visibility();
+
+                app.user = {roles: ['Admin']};
+                site.last_scan_status = 'COMPLETED';
+                app.scanHistory = {site_id: 1, page: 1, page_size: 15,
+                    items: [{id: 9, site_id: 1, status: 'RUNNING'}]};
+                const knownInHistory = visibility();
+                const otherSiteUnaffected = !app.isSiteRunning({id: 2, last_scan_status: 'COMPLETED'});
+                const requests = [];
+                let oldScanStatus = 'RUNNING';
+                let poll = null;
+                window.setInterval = callback => { poll = callback; return 123; };
+                window.clearInterval = () => { poll = null; };
+                app.apiFetch = async url => {
+                    requests.push(url);
+                    if (url === '/api/v1/sites') return [site];
+                    if (url === '/api/v1/scans/9') return {id: 9, status: oldScanStatus};
+                    throw Error(`Unexpected request: ${url}`);
+                };
+                await app.loadSites();
+                const stillRunning = visibility();
+                const pollingStarted = Boolean(poll);
+                oldScanStatus = 'CANCELLED';
+                await poll();
+                const afterRefresh = visibility();
+                const pollingStopped = !poll;
+                app.scanHistory.items = [{id: 10, site_id: 1, status: 'RUNNING'}];
+                await app.loadSites();
+                const latestFinished = visibility();
+                return {runningAdmin, finishedAdmin, finishedOperator, runningOperator,
+                    knownInHistory, otherSiteUnaffected, stillRunning, pollingStarted,
+                    afterRefresh, pollingStopped, latestFinished, requests};
+            }""", expressions)
+        finally:
+            browser.close()
+
+    running_admin = {
+        "scan": False, "stop": True, "baseline": False, "cleanup": False,
+        "delete": False, "history_cleanup": False,
+    }
+    finished_admin = {
+        "scan": True, "stop": False, "baseline": True, "cleanup": True,
+        "delete": True, "history_cleanup": True,
+    }
+    assert result["runningAdmin"] == running_admin
+    assert all(state == finished_admin for state in result["finishedAdmin"].values())
+    assert result["finishedOperator"] == {
+        "scan": True, "stop": False, "baseline": False, "cleanup": False,
+        "delete": False, "history_cleanup": False,
+    }
+    assert result["runningOperator"] == running_admin
+    assert result["knownInHistory"] == running_admin
+    assert result["otherSiteUnaffected"]
+    assert result["stillRunning"] == running_admin
+    assert result["pollingStarted"]
+    assert result["afterRefresh"] == finished_admin
+    assert result["pollingStopped"]
+    assert result["latestFinished"] == finished_admin
+    assert result["requests"] == [
+        "/api/v1/sites", "/api/v1/scans/9",
+        "/api/v1/sites", "/api/v1/scans/9",
+        "/api/v1/sites",
+    ]
 
 
 def test_static_tailwind_build_css_computed_styles() -> None:
@@ -3946,7 +4060,7 @@ def test_dashboard_version_sorting_and_combined_filters() -> None:
                 window.fetch = async () => ({
                     status: 200, ok: true,
                     headers: {get: () => 'application/json'},
-                    json: async () => ({version: '2.9.9'})
+                    json: async () => ({version: '2.9.10'})
                 });
                 const app = sentinelApp();
                 await app.loadAppVersion();
@@ -4069,7 +4183,7 @@ def test_dashboard_version_sorting_and_combined_filters() -> None:
                 };
             }""")
             assert result == {
-                "version": "2.9.9",
+                "version": "2.9.10",
                 "sorted": [1, 2, 3, 4, 6, 8, 5, 7],
                 "filtered": [6],
                 "suspended": [7],
