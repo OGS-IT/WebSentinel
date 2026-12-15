@@ -1,5 +1,5 @@
 /**
- * OGS Web Integrity Sentinel (v2.9.8) - Alpine.js SPA Controller
+ * OGS Web Integrity Sentinel (v2.9.9) - Alpine.js SPA Controller
  * Consumes exclusively /api/v1/* endpoints.
  */
 function sentinelApp() {

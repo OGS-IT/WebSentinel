@@ -183,7 +183,7 @@ def test_help_readme_is_available_to_authenticated_users(
 ) -> None:
     response = client.get("/api/v1/help/readme")
     assert response.status_code == 200
-    assert response.json()["content"].startswith("# OGS Web Integrity Sentinel (v2.9.8)")
+    assert response.json()["content"].startswith("# OGS Web Integrity Sentinel (v2.9.9)")
 
     _set_signed_session_cookie(
         client,
@@ -2630,14 +2630,14 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
     test_settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Health check includes version 2.9.8
+    # Health check includes version 2.9.9
     health_resp = client.get("/health")
     assert health_resp.status_code == 200
-    assert health_resp.json()["version"] == "2.9.8"
+    assert health_resp.json()["version"] == "2.9.9"
 
     index_resp = client.get("/")
     assert index_resp.status_code == 200
-    assert "/static/app.js?v=2.9.8" in index_resp.text
+    assert "/static/app.js?v=2.9.9" in index_resp.text
 
     # GET /api/v1/sites/languages returns full catalog (must not collide with /{site_id})
     langs_resp = client.get("/api/v1/sites/languages")
@@ -3544,7 +3544,25 @@ def test_smtp_uses_active_environment_settings(
 
 
 def test_notification_preview_markup_and_site_field_order(client: TestClient) -> None:
-    soup = BeautifulSoup(client.get("/").text, "html.parser")
+    page_response = client.get("/")
+    soup = BeautifulSoup(page_response.text, "html.parser")
+    assert soup.find(
+        "link",
+        attrs={"rel": "stylesheet", "href": "/static/tailwind.css?v=2.9.9"},
+    ) is not None
+    assert "cdn.tailwindcss.com" not in page_response.text
+    tailwind_response = client.get("/static/tailwind.css")
+    assert tailwind_response.status_code == 200
+    tailwind_css = tailwind_response.text
+    assert tailwind_css.strip()
+    assert all(
+        selector in tailwind_css
+        for selector in (".bg-slate-50", ".w-32", ".text-rose-600", ".flex-col")
+    )
+    assert soup.find(
+        "script",
+        attrs={"src": "https://cdn.jsdelivr.net/npm/alpinejs@3.14.3/dist/cdn.min.js"},
+    ) is not None
     help_button = soup.find("button", string="? Help")
     assert help_button is not None and help_button.get("@click") == "openHelp($event.currentTarget)"
     settings_button = soup.find("button", attrs={"@click": "openGeneralSettings()"})
@@ -3742,6 +3760,39 @@ def test_notification_preview_markup_and_site_field_order(client: TestClient) ->
     assert modal.find("template", attrs={"x-if": "!emailPreview || !emailPreview.html_body"})
 
 
+def test_static_tailwind_build_css_computed_styles() -> None:
+    with sync_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Browser Chromium di Playwright non installato")
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_page()
+            page.set_content(
+                '<div id="sample" class="bg-slate-50 flex flex-col w-32 text-rose-600"></div>'
+            )
+            css_path = Path(__file__).resolve().parents[1] / "app" / "static" / "tailwind.css"
+            page.add_style_tag(path=str(css_path))
+            computed = page.locator("#sample").evaluate(
+                """element => {
+                    const style = getComputedStyle(element);
+                    return {
+                        background: style.backgroundColor,
+                        color: style.color,
+                        direction: style.flexDirection,
+                        width: style.width
+                    };
+                }"""
+            )
+            assert computed == {
+                "background": "rgb(248, 250, 252)",
+                "color": "rgb(225, 29, 72)",
+                "direction": "column",
+                "width": "128px",
+            }
+        finally:
+            browser.close()
+
+
 def test_delete_baselines_ui_controller() -> None:
     with sync_playwright() as playwright:
         if not Path(playwright.chromium.executable_path).is_file():
@@ -3895,7 +3946,7 @@ def test_dashboard_version_sorting_and_combined_filters() -> None:
                 window.fetch = async () => ({
                     status: 200, ok: true,
                     headers: {get: () => 'application/json'},
-                    json: async () => ({version: '2.9.8'})
+                    json: async () => ({version: '2.9.9'})
                 });
                 const app = sentinelApp();
                 await app.loadAppVersion();
@@ -4018,7 +4069,7 @@ def test_dashboard_version_sorting_and_combined_filters() -> None:
                 };
             }""")
             assert result == {
-                "version": "2.9.8",
+                "version": "2.9.9",
                 "sorted": [1, 2, 3, 4, 6, 8, 5, 7],
                 "filtered": [6],
                 "suspended": [7],

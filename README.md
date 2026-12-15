@@ -1,8 +1,15 @@
-# OGS Web Integrity Sentinel (v2.9.8)
+# OGS Web Integrity Sentinel (v2.9.9)
 
 Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale multi-lingua e verifica semantica contestuale tramite LLM per i portali web e le piattaforme operative dell'**OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)**.
 
 ---
+
+## Novità della Versione 2.9.9 (Schema DB v16)
+
+- Tailwind CSS 3.4.17 viene compilato in `app/static/tailwind.css` a partire da `app/static/src/tailwind.css`; il CSS generato è incluso nel repository e servito come file statico. Per rigenerarlo servono Node.js 18+ e npm: eseguire `npm ci` e `npm run build:css`; durante lo sviluppo è disponibile `npm run watch:css`.
+- La scansione delle classi comprende `app/templates/**/*.html` e `app/static/**/*.js`, incluse le classi letterali usate nei binding Alpine. Le classi Tailwind costruite dinamicamente non sono usate; le classi delle funzioni dinamiche sono stringhe complete nel JavaScript.
+- Il template non usa più il Play CDN Tailwind. Alpine.js 3.14.3 resta caricato dal CDN. Node/npm sono necessari solo per build e sviluppo, non nel container/server runtime; il deployment deve includere il CSS generato.
+- La suite verifica presenza, contenuto e serving HTTP del CSS generato. Lo schema database resta v16.
 
 ## Novità della Versione 2.9.8 (Schema DB v16)
 
