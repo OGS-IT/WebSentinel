@@ -1,8 +1,27 @@
-# OGS Web Integrity Sentinel (v2.9.10)
+# OGS Web Integrity Sentinel (v2.9.14)
 
 Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale multi-lingua e verifica semantica contestuale tramite LLM per i portali web e le piattaforme operative dell'**OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)**.
 
 ---
+
+## Novità della Versione 2.9.14 (Schema DB v17)
+
+- Nel dettaglio scansione i filtri delle pagine sono nella riga sotto le intestazioni della tabella, come nella dashboard; il contatore rimane sotto la tabella.
+
+## Novità della Versione 2.9.13 (Schema DB v17)
+
+- Nel form sito le soglie euristica e visuale e la policy LLM sono affiancate su tre colonne desktop.
+- Nel dettaglio scansione i filtri client-side su URL, lingua/ruolo/agent/referer, HTTP, diff/pHash, verdetto e rischio si combinano con AND; contatore e pulsante di azzeramento restano disponibili durante il refresh. I filtri numerici accettano un minimo o un intervallo inclusivo: per diff/pHash basta che uno dei due valori corrisponda.
+
+## Novità della Versione 2.9.12 (Schema DB v17)
+
+- Ogni sito può configurare `consider_suspicious_with_anomalies`, attivo per default: una risposta LLM COHERENT con motivi di revisione diventa SUSPICIOUS. Disattivandolo resta il verdetto originale, anche per HTML non disponibile o contenuto opaco/troncato; ciò può consentire la promozione automatica a baseline se abilitata. Errori dell'API continuano a produrre SUSPICIOUS.
+- La migrazione v16 → v17 aggiunge il parametro con default attivo per i siti esistenti. Dopo backup e arresto dell'applicazione, usare `python -m app.core.migrations upgrade` per avanzare; per il rollback eseguire `python -m app.core.migrations downgrade --target-version 16` prima di ripristinare il codice precedente. Il downgrade elimina le impostazioni del parametro.
+
+## Novità della Versione 2.9.11 (Schema DB v16)
+
+- Quando è prevista l'analisi LLM, il sistema estrae staticamente indicatori limitati dall'HTML acquisito e dal diff, inclusi script, eventi, collegamenti e incorporamenti: gli estratti sono dati non fidati, mai codice eseguito dall'estrattore o istruzioni per il modello. La precedente acquisizione con Playwright continua a renderizzare la pagina ed eseguirne gli script.
+- Con il parametro di revisione attivo, i casi con istruzioni sospette, script opachi, contenuto troncato o HTML non disponibile richiedono revisione manuale e non possono essere automaticamente classificati COHERENT. Il rilevamento è euristico: non garantisce l'immunità dalla prompt injection e non cambia le soglie che decidono se invocare l'LLM; script invisibili da soli potrebbero quindi non attivare l'analisi.
 
 ## Novità della Versione 2.9.10 (Schema DB v16)
 

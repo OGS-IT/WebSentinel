@@ -17,7 +17,7 @@ from app.models.domain import DistributionList, SchemaVersion, utcnow
 
 logger = logging.getLogger(__name__)
 
-TARGET_SCHEMA_VERSION: int = 16
+TARGET_SCHEMA_VERSION: int = 17
 BASELINE_V1_DESCRIPTION: str = "Baseline v1.0.0 schema"
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -727,6 +727,29 @@ def _downgrade_v16_to_v15(conn: Connection, inspector: Inspector) -> None:
     drop_column(conn, "monitored_sites", "never_monitor_pages")
 
 
+def _upgrade_v16_to_v17(conn: Connection, inspector: Inspector) -> None:
+    _ = inspector
+    add_column(
+        conn,
+        "monitored_sites",
+        "consider_suspicious_with_anomalies",
+        "TINYINT(1) NOT NULL DEFAULT 1",
+        "BOOLEAN NOT NULL DEFAULT 1",
+    )
+    if column_exists(conn, "monitored_sites", "consider_suspicious_with_anomalies"):
+        conn.execute(text(
+            "UPDATE monitored_sites SET consider_suspicious_with_anomalies = 1 "
+            "WHERE consider_suspicious_with_anomalies IS NULL"
+        ))
+
+
+def _downgrade_v17_to_v16(conn: Connection, inspector: Inspector) -> None:
+    _ = inspector
+    drop_column(conn, "monitored_sites", "consider_suspicious_with_anomalies")
+    if table_exists(conn, "schema_versions"):
+        conn.execute(text("DELETE FROM schema_versions WHERE version = :ver"), {"ver": 17})
+
+
 MIGRATIONS: list[MigrationRevision] = [
     MigrationRevision(
         version=2,
@@ -817,6 +840,12 @@ MIGRATIONS: list[MigrationRevision] = [
         description="Add never_monitor_pages JSON list to monitored_sites",
         upgrade=_upgrade_v15_to_v16,
         downgrade=_downgrade_v16_to_v15,
+    ),
+    MigrationRevision(
+        version=17,
+        description="Add per-site policy for suspicious LLM review reasons",
+        upgrade=_upgrade_v16_to_v17,
+        downgrade=_downgrade_v17_to_v16,
     ),
 ]
 
