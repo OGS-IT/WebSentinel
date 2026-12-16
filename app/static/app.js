@@ -1,5 +1,5 @@
 /**
- * OGS Web Integrity Sentinel (v2.9.9) - Alpine.js SPA Controller
+ * OGS Web Integrity Sentinel (v2.9.14) - Alpine.js SPA Controller
  * Consumes exclusively /api/v1/* endpoints.
  */
 function sentinelApp() {
@@ -61,6 +61,7 @@ function sentinelApp() {
     },
 
     scanDetail: null,
+    pageFilters: { url: "", languageRole: "", http: "", diffPhash: "", verdict: "", riskScore: "" },
     pageSimulationSummaries: new Map(),
     selectedPageResult: null,
     diffDetailOpen: false,
@@ -91,6 +92,7 @@ function sentinelApp() {
       simulated_agents_count: 1,
       simulated_referers_count: 1,
       save_coherent_as_baseline: false,
+      consider_suspicious_with_anomalies: true,
       evaluate_random_languages_with_llm: true,
       is_active: true,
       cron_minute: "0",
@@ -123,14 +125,18 @@ function sentinelApp() {
       return this.openSiteModal(null);
     },
 
-    get isSelectedSiteRunning() {
+    isSiteRunning(site) {
       return Boolean(
-        this.selectedSite &&
-        (this.selectedSite.last_scan_status === "RUNNING" ||
+        site &&
+        (site.last_scan_status === "RUNNING" ||
           this.scanHistory.items.some(
-            (item) => item.site_id === this.selectedSite.id && item.status === "RUNNING"
+            (item) => item.site_id === site.id && item.status === "RUNNING"
           ))
       );
+    },
+
+    get isSelectedSiteRunning() {
+      return this.isSiteRunning(this.selectedSite);
     },
 
     get canApproveSelectedBaseline() {
@@ -149,6 +155,60 @@ function sentinelApp() {
 
     get activeSitesCount() {
       return this.sites.filter((s) => s.is_active).length;
+    },
+
+    get pageResults() {
+      return Array.isArray(this.scanDetail?.page_results) ? this.scanDetail.page_results : [];
+    },
+
+    get filteredPageResults() {
+      const normalize = (value) => String(value ?? "").trim().toLocaleLowerCase();
+      const filters = Object.fromEntries(
+        Object.entries(this.pageFilters).map(([key, value]) => [key, normalize(value)])
+      );
+      const number = "[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)";
+      const rangePattern = new RegExp(`^(${number})\\s*-\\s*(${number})$`);
+      const numberPattern = new RegExp(`^(${number})$`);
+      const matchesNumeric = (query, values, text) => {
+        if (!query) return true;
+        const range = query.match(rangePattern);
+        const minimum = query.match(numberPattern);
+        if (range || minimum) {
+          const lower = Number((range || minimum)[1]);
+          const upper = range ? Number(range[2]) : Infinity;
+          return values.some((value) =>
+            value !== null && value !== undefined && value !== "" &&
+            Number.isFinite(Number(value)) && Number(value) >= lower && Number(value) <= upper
+          );
+        }
+        return normalize(text).includes(query);
+      };
+      return this.pageResults.filter((row) => {
+        const role = row.language === this.scanDetail?.site_static_language
+          ? "Riferimento"
+          : `Random vs ${row.compared_baseline_language || this.scanDetail?.site_static_language || ""}`;
+        const languageText = [
+          row.language, role, row.simulated_agent || "N/D",
+          row.simulated_referer === "" ? "Diretto" : (row.simulated_referer || "N/D"),
+        ].join(" ");
+        const diffText = [
+          row.is_baseline_created ? "Baseline Iniziale" :
+            (typeof row.diff_ratio === "number" ? `${row.diff_ratio.toFixed(2)}%` : row.diff_ratio),
+          row.baseline_promoted && !row.is_baseline_created ? "Nuova baseline" : "",
+          row.visual_diff_distance != null ? `pHash: ${row.visual_diff_distance}` : "",
+        ].join(" ");
+        return normalize(row.page_url).includes(filters.url) &&
+          normalize(languageText).includes(filters.languageRole) &&
+          normalize(row.http_status ?? "-").includes(filters.http) &&
+          matchesNumeric(filters.diffPhash, [row.diff_ratio, row.visual_diff_distance], diffText) &&
+          normalize(row.llm_verdict || "Non invocato (invariato)").includes(filters.verdict) &&
+          matchesNumeric(filters.riskScore, [row.llm_risk_score],
+            row.llm_risk_score != null ? `${row.llm_risk_score} / 100` : "-");
+      });
+    },
+
+    resetPageFilters() {
+      this.pageFilters = { url: "", languageRole: "", http: "", diffPhash: "", verdict: "", riskScore: "" };
     },
 
     get selectableHistoryScanIds() {
@@ -311,7 +371,7 @@ function sentinelApp() {
 
     syncScanPolling() {
       const shouldPoll =
-        (this.view === "dashboard" && this.sites.some((site) => site.last_scan_status === "RUNNING")) ||
+        (this.view === "dashboard" && this.sites.some((site) => this.isSiteRunning(site))) ||
         (this.view === "history" && this.isSelectedSiteRunning);
       if (!shouldPoll) {
         this.stopPolling();
@@ -464,6 +524,23 @@ function sentinelApp() {
         const previous = new Map(this.sites.map((site) => [site.id, site]));
         this.sites = await this.apiFetch("/api/v1/sites");
         this.syncScanPolling();
+        const history = this.scanHistory;
+        if (this.view === "dashboard" &&
+            this.sites.some((site) => site.id === history.site_id) &&
+            history.items.some((item) => item.status === "RUNNING")) {
+          const site = this.sites.find((item) => item.id === history.site_id);
+          const items = await Promise.all(history.items.map(async (item) => {
+            if (item.site_id !== site.id || item.status !== "RUNNING") return item;
+            const scan = item.id === site.last_scan_id
+              ? { status: site.last_scan_status }
+              : await this.apiFetch(`/api/v1/scans/${item.id}`);
+            return { ...item, status: scan.status };
+          }));
+          if (this.view === "dashboard" && this.scanHistory === history) {
+            this.scanHistory = { ...history, items };
+            this.syncScanPolling();
+          }
+        }
         for (const site of this.sites) {
           const old = previous.get(site.id);
           if (old && site.last_scan_has_notification_preview &&
@@ -638,6 +715,7 @@ function sentinelApp() {
           simulated_agents_count: Number(site.simulated_agents_count ?? 1),
           simulated_referers_count: Number(site.simulated_referers_count ?? 1),
           save_coherent_as_baseline: site.save_coherent_as_baseline ?? false,
+          consider_suspicious_with_anomalies: site.consider_suspicious_with_anomalies ?? true,
           evaluate_random_languages_with_llm:
             site.evaluate_random_languages_with_llm !== undefined &&
             site.evaluate_random_languages_with_llm !== null
@@ -681,6 +759,7 @@ function sentinelApp() {
               simulated_agents_count: Number(freshSite.simulated_agents_count ?? 1),
               simulated_referers_count: Number(freshSite.simulated_referers_count ?? 1),
               save_coherent_as_baseline: freshSite.save_coherent_as_baseline ?? false,
+              consider_suspicious_with_anomalies: freshSite.consider_suspicious_with_anomalies ?? true,
               evaluate_random_languages_with_llm: Boolean(
                 freshSite.evaluate_random_languages_with_llm
               ),
@@ -722,6 +801,7 @@ function sentinelApp() {
           simulated_agents_count: 1,
           simulated_referers_count: 1,
           save_coherent_as_baseline: false,
+          consider_suspicious_with_anomalies: true,
           evaluate_random_languages_with_llm: true,
           is_active: true,
           cron_minute: "0",
@@ -767,6 +847,7 @@ function sentinelApp() {
         simulated_agents_count: Number(this.siteForm.simulated_agents_count ?? 1),
         simulated_referers_count: Number(this.siteForm.simulated_referers_count ?? 1),
         save_coherent_as_baseline: Boolean(this.siteForm.save_coherent_as_baseline),
+        consider_suspicious_with_anomalies: Boolean(this.siteForm.consider_suspicious_with_anomalies),
         evaluate_random_languages_with_llm: Boolean(
           this.siteForm.evaluate_random_languages_with_llm
         ),
@@ -1119,7 +1200,8 @@ function sentinelApp() {
       try {
         const data = await this.apiFetch(`/api/v1/scans/${scanId}`);
         this.scanDetail = data;
-        this.pageSimulationSummaries = this.buildPageSimulationSummaries(data.page_results || []);
+        const pageResults = Array.isArray(data.page_results) ? data.page_results : [];
+        this.pageSimulationSummaries = this.buildPageSimulationSummaries(pageResults);
         if (!this.selectedSite) {
           this.selectedSite = {
             id: data.site_id,
@@ -1128,7 +1210,7 @@ function sentinelApp() {
           };
         }
         if (this.selectedPageResult) {
-          const updatedRow = data.page_results.find((r) => r.id === this.selectedPageResult.id);
+          const updatedRow = pageResults.find((r) => r.id === this.selectedPageResult.id);
           if (updatedRow) {
             this.selectedPageResult = updatedRow;
           }

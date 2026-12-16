@@ -89,6 +89,9 @@ class MonitoredSite(Base):
     simulated_agents_count: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     simulated_referers_count: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     save_coherent_as_baseline: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    consider_suspicious_with_anomalies: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default="1", nullable=False
+    )
     evaluate_random_languages_with_llm: Mapped[bool] = mapped_column(
         Boolean, default=True, nullable=False
     )

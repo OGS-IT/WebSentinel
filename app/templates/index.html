@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>OGS Web Integrity Sentinel</title>
-  <link rel="stylesheet" href="/static/tailwind.css?v=2.9.9" />
+  <link rel="stylesheet" href="/static/tailwind.css?v=2.9.14" />
   <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.3/dist/cdn.min.js"></script>
   <style>
     [x-cloak] { display: none !important; }
@@ -309,7 +309,7 @@
                         <div class="inline-flex items-start justify-end gap-2">
                           <div class="flex flex-col items-end gap-2">
                             <button
-                              x-show="canManage && site.last_scan_status !== 'RUNNING'"
+                              x-show="canManage && !isSiteRunning(site)"
                               @click="triggerScan(site)"
                               :disabled="triggeringSiteId === site.id"
                               class="w-32 px-2.5 py-1.5 rounded-md bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200 font-semibold transition disabled:opacity-50"
@@ -317,7 +317,7 @@
                               <span x-text="triggeringSiteId === site.id ? 'Avvio...' : 'Scansiona Ora'"></span>
                             </button>
                             <button
-                              x-show="isAdmin"
+                              x-show="isAdmin && !isSiteRunning(site)"
                               @click="deleteSiteBaselines(site)"
                               :disabled="deleteBaselineDialog.loading && deleteBaselineDialog.site?.id === site.id"
                               class="w-32 px-2.5 py-1.5 rounded-md bg-sky-50 hover:bg-sky-100 text-rose-600 border border-sky-200 text-xs font-semibold transition disabled:opacity-50"
@@ -326,7 +326,7 @@
                             </button>
                           </div>
                           <button
-                            x-show="canManage && site.last_scan_status === 'RUNNING'"
+                            x-show="canManage && isSiteRunning(site)"
                             @click="stopSiteScan(site)"
                             :disabled="stoppingSiteId === site.id"
                             class="px-2.5 py-1.5 rounded-md bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-semibold transition disabled:opacity-50"
@@ -342,7 +342,7 @@
                               Storico
                             </button>
                             <button
-                              x-show="isAdmin"
+                              x-show="isAdmin && !isSiteRunning(site)"
                               @click="openHistoryCleanup(site, 'all')"
                               class="w-32 px-2.5 py-1.5 rounded-md bg-slate-100 hover:bg-slate-200 text-rose-600 border border-slate-200 text-xs font-semibold text-center transition"
                             >
@@ -359,7 +359,7 @@
                               Modifica
                             </button>
                             <button
-                              x-show="isAdmin"
+                              x-show="isAdmin && !isSiteRunning(site)"
                               @click="deleteSite(site)"
                               class="w-24 px-2.5 py-1.5 rounded-md bg-white hover:bg-rose-50 text-rose-600 border border-slate-200 hover:border-rose-200 text-center transition"
                             >
@@ -408,7 +408,7 @@
                 <span x-text="stoppingSiteId === selectedSite?.id ? 'Interruzione...' : 'Interrompi'"></span>
               </button>
               <button
-                x-show="isAdmin && selectedSite"
+                x-show="isAdmin && selectedSite && !isSelectedSiteRunning"
                 @click="openHistoryCleanup(selectedSite, 'selected')"
                 :disabled="!hasSelectedHistoryScans"
                 :title="hasSelectedHistoryScans ? 'Elimina le scansioni selezionate' : 'Seleziona almeno una scansione eliminabile'"
@@ -602,9 +602,38 @@
                     <th class="px-5 py-3 text-left">Risk Score</th>
                     <th class="px-5 py-3 text-right whitespace-nowrap w-36">Ispeziona</th>
                   </tr>
+                  <tr class="bg-white normal-case tracking-normal">
+                    <th class="px-3 py-2">
+                      <label for="filter_page_url" class="block text-[11px] font-semibold text-slate-600 mb-1">Filtra URL Pagina</label>
+                      <input id="filter_page_url" type="search" x-model.trim="pageFilters.url" placeholder="URL o parte dell'URL" class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs" />
+                    </th>
+                    <th class="px-3 py-2">
+                      <label for="filter_page_language" class="block text-[11px] font-semibold text-slate-600 mb-1">Filtra Lingua / Ruolo</label>
+                      <input id="filter_page_language" type="search" x-model.trim="pageFilters.languageRole" placeholder="Lingua, ruolo, agent, referer" class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs" />
+                    </th>
+                    <th class="px-3 py-2">
+                      <label for="filter_page_http" class="block text-[11px] font-semibold text-slate-600 mb-1">Filtra HTTP</label>
+                      <input id="filter_page_http" type="search" x-model.trim="pageFilters.http" placeholder="Codice HTTP" class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs" />
+                    </th>
+                    <th class="px-3 py-2">
+                      <label for="filter_page_diff" class="block text-[11px] font-semibold text-slate-600 mb-1">Filtra Diff % / pHash</label>
+                      <input id="filter_page_diff" type="search" x-model.trim="pageFilters.diffPhash" placeholder="Minimo o min-max" class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs" />
+                    </th>
+                    <th class="px-3 py-2">
+                      <label for="filter_page_verdict" class="block text-[11px] font-semibold text-slate-600 mb-1">Filtra Verdetto LLM</label>
+                      <input id="filter_page_verdict" type="search" x-model.trim="pageFilters.verdict" placeholder="Verdetto" class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs" />
+                    </th>
+                    <th class="px-3 py-2">
+                      <label for="filter_page_risk" class="block text-[11px] font-semibold text-slate-600 mb-1">Filtra Risk Score</label>
+                      <input id="filter_page_risk" type="search" x-model.trim="pageFilters.riskScore" placeholder="Minimo o min-max" class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs" />
+                    </th>
+                    <th class="px-3 py-2 text-right">
+                      <button type="button" @click="resetPageFilters()" class="text-xs font-medium text-sky-700 hover:underline">Azzera filtri</button>
+                    </th>
+                  </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-200 bg-white">
-                  <template x-if="!scanDetail?.page_results || scanDetail.page_results.length === 0">
+                  <template x-if="pageResults.length === 0">
                     <tr>
                       <td colspan="7" class="px-6 py-8 text-center text-xs text-slate-500">
                         <span x-text="scanDetail?.status === 'RUNNING' ? 'Crawling e analisi delle pagine in corso...' : 'Nessun risultato pagina registrato.'"></span>
@@ -612,7 +641,13 @@
                     </tr>
                   </template>
 
-                  <template x-for="row in (scanDetail?.page_results || [])" :key="row.id">
+                  <template x-if="pageResults.length > 0 && filteredPageResults.length === 0">
+                    <tr>
+                      <td colspan="7" class="px-6 py-8 text-center text-xs text-slate-500">Nessuna pagina soddisfa i filtri attivi.</td>
+                    </tr>
+                  </template>
+
+                  <template x-for="row in filteredPageResults" :key="row.id">
                     <tr
                       @click="inspectPageResult(row)"
                       class="cursor-pointer transition"
@@ -647,8 +682,8 @@
                         </template>
                         <template x-if="!row.is_baseline_created">
                           <div>
-                            <span class="font-semibold" :class="row.heuristic_changed ? 'text-amber-700' : 'text-slate-700'" x-text="row.diff_ratio.toFixed(2) + '%'"></span>
-                            <span class="text-slate-400 ml-1" x-text="row.visual_diff_distance !== null ? '(pHash: ' + row.visual_diff_distance + ')' : ''"></span>
+                            <span class="font-semibold" :class="row.heuristic_changed ? 'text-amber-700' : 'text-slate-700'" x-text="typeof row.diff_ratio === 'number' ? row.diff_ratio.toFixed(2) + '%' : '-'"></span>
+                            <span class="text-slate-400 ml-1" x-text="row.visual_diff_distance != null ? '(pHash: ' + row.visual_diff_distance + ')' : ''"></span>
                           </div>
                         </template>
                       </td>
@@ -665,7 +700,7 @@
                         </template>
                       </td>
                       <td class="px-5 py-3.5 whitespace-nowrap text-xs font-semibold">
-                        <span x-text="row.llm_risk_score !== null ? row.llm_risk_score + ' / 100' : '-'"></span>
+                        <span x-text="row.llm_risk_score != null ? row.llm_risk_score + ' / 100' : '-'"></span>
                       </td>
                       <td class="px-5 py-3.5 whitespace-nowrap w-36 text-right text-xs">
                         <button type="button" @click.stop="inspectPageResult(row, $event.currentTarget)" class="text-sky-600 font-semibold hover:underline">Dettaglio differenze</button>
@@ -674,6 +709,9 @@
                   </template>
                 </tbody>
               </table>
+            </div>
+            <div class="px-6 py-3 text-[11px] text-slate-600">
+              <span x-text="'Mostrato ' + filteredPageResults.length + ' di ' + pageResults.length + ' pagine'"></span>
             </div>
           </div>
 
@@ -1214,7 +1252,6 @@
             <label for="site_simulated_referers_count" class="block text-xs font-semibold text-slate-700 mb-1">N. Referer da simulare</label>
             <input id="site_simulated_referers_count" type="number" min="0" max="20" step="1" required x-model.number="siteForm.simulated_referers_count" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none" />
             <p class="mt-1 text-[11px] text-slate-500">Pagina/URL di provenienza simulata (diretto, Google, Bing). La selezione è condivisa tra le lingue della pagina; 0 = navigazione diretta.</p>
-            <p class="mt-1 text-[11px] text-slate-500">Lingue, agent e referer sono selezionati casualmente per ogni pagina e restano condivisi tra le lingue acquisite per quella pagina.</p>
           </div>
           <div class="flex items-start gap-2.5 pt-1">
             <input type="checkbox" id="site_save_coherent_baseline" x-model="siteForm.save_coherent_as_baseline" class="mt-0.5 rounded border-slate-300 text-sky-600 focus:ring-sky-500" />
@@ -1253,7 +1290,7 @@
           <p class="text-[11px] text-slate-500">Cron: <span class="font-mono font-semibold text-slate-700" x-text="[siteForm.cron_minute, siteForm.cron_hour, siteForm.cron_day, siteForm.cron_month, siteForm.cron_day_of_week].map(v => (v || '').trim() || '*').join(' ')"></span></p>
         </div>
 
-        <div class="grid grid-cols-2 gap-4">
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 items-start">
           <div>
             <label class="block text-xs font-semibold text-slate-700 mb-1">Soglia Diff Euristico (%)</label>
             <input
@@ -1278,6 +1315,10 @@
               x-model.number="siteForm.phash_threshold"
               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
             />
+          </div>
+          <div class="flex items-start gap-2.5 pt-1">
+            <input type="checkbox" id="site_consider_suspicious_with_anomalies" x-model="siteForm.consider_suspicious_with_anomalies" class="mt-0.5 rounded border-slate-300 text-sky-600 focus:ring-sky-500" />
+            <label for="site_consider_suspicious_with_anomalies" class="text-xs font-semibold text-slate-700 cursor-pointer">Considera SUSPICIOUS una valutazione LLM COHERENT con presenza di anomalie</label>
           </div>
         </div>
 
@@ -1390,6 +1431,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=2.9.9"></script>
+  <script src="/static/app.js?v=2.9.14"></script>
 </body>
 </html>
