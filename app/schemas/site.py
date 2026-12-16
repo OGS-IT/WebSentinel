@@ -57,6 +57,7 @@ class SiteBase(BaseModel):
     simulated_agents_count: int = Field(default=1, ge=0, le=20)
     simulated_referers_count: int = Field(default=1, ge=0, le=20)
     save_coherent_as_baseline: bool = Field(default=False)
+    consider_suspicious_with_anomalies: bool = Field(default=True)
     evaluate_random_languages_with_llm: bool = Field(default=True)
     is_active: bool = Field(default=True)
     scan_interval_minutes: int = Field(default=60, ge=1, le=10080)
@@ -123,6 +124,7 @@ class SiteUpdate(BaseModel):
     simulated_agents_count: int | None = Field(default=None, ge=0, le=20)
     simulated_referers_count: int | None = Field(default=None, ge=0, le=20)
     save_coherent_as_baseline: bool | None = None
+    consider_suspicious_with_anomalies: bool | None = None
     evaluate_random_languages_with_llm: bool | None = None
     is_active: bool | None = None
     scan_interval_minutes: int | None = Field(default=None, ge=1, le=10080)

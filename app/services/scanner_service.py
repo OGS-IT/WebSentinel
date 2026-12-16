@@ -267,6 +267,8 @@ async def execute_scan_background(scan_id: int) -> None:
                     language=artifact.language,
                     reference_language=reference_language,
                     normalized_text=artifact.normalized_text,
+                    raw_html_path=artifact.raw_html_path,
+                    consider_suspicious_with_anomalies=site.consider_suspicious_with_anomalies,
                     diff_ratio=evaluation.diff_ratio,
                     visual_diff_distance=evaluation.visual_diff_distance,
                     new_external_domains=evaluation.new_external_domains,
