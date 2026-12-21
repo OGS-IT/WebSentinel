@@ -59,7 +59,7 @@ def create_app() -> FastAPI:
             "Sistema di monitoraggio anti-defacement e verifica dell'integrità dei siti web "
             "istituzionali e portali di interscambio dati per OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)."
         ),
-        version="3.1.0",
+        version="3.1.1",
         lifespan=lifespan,
     )
 

@@ -1,4 +1,4 @@
-# OGS Web Integrity Sentinel (v3.1.0)
+# OGS Web Integrity Sentinel (v3.1.1)
 
 Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale multi-lingua e verifica semantica contestuale tramite LLM per i portali web e le piattaforme operative dell'**OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)**.
 
@@ -32,6 +32,12 @@ Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale
   sovrascrivere le policy correnti.
 - Nel dettaglio scansione le etichette sopra gli input della riga di filtro pagina sono rimosse, mantenendo placeholder e attributi `aria-label`.
 - Nel form sito il campo Security-check usa lo stesso stile del campo lingua statica e sta nella riga immediatamente sopra Pianificazione Scansione (Cron).
+
+## Novità della Versione 3.1.1 (Schema DB v19)
+
+- Corretto il falso positivo di analisi incompleta: i link `<a>` oltre il limite non determinano incompletezza.
+- `MAX_ELEMENTS` è 60 per tipo; per gli altri elementi security-relevant e per gli eventi oltre il limite l'analisi resta incompleta.
+- Lo schema DB resta v19: non è necessaria alcuna migrazione per database già in v19. I database precedenti seguono la catena esistente; il rollback alla v3.1.0 richiede solo il ripristino del codice.
 
 ## Novità della Versione 3.0.0 (Schema DB v18)
 

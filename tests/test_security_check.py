@@ -70,8 +70,22 @@ def test_incomplete_or_missing_baseline_requires_review():
         current_html="<p>current</p>", baseline_html=None, baseline_unavailable=True,
     )
     assert missing is not None and not missing["initial"] and missing["requires_review"]
-    truncated = check("<iframe src='/x'></iframe>" * 41)
+    truncated = check("<iframe src='/x'></iframe>" * 61)
     assert truncated is not None and truncated["incomplete"] and truncated["requires_review"]
+
+
+def test_many_links_do_not_create_incomplete_report():
+    html = "<a href='/x'>t</a>" * 168
+    report = check(html, html)
+    assert report is not None
+    assert not report["incomplete"] and not report["requires_review"]
+
+
+def test_many_links_do_not_hide_severe_script():
+    clean = "<a href='/x'>t</a>" * 168
+    report = check(clean + '<script>eval("1")</script>', clean)
+    assert report is not None
+    assert report["severe"] and report["force_suspicious"]
 
 
 def test_event_changes_and_duplicate_severe_indicators():

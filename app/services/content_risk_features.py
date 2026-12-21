@@ -8,7 +8,7 @@ from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
 MAX_INPUT_CHARS = 1_000_000
-MAX_ELEMENTS = 40
+MAX_ELEMENTS = 60
 MAX_EXCERPT = 160
 logger = logging.getLogger(__name__)
 
@@ -72,6 +72,12 @@ class _RiskParser(HTMLParser):
         else:
             self.uncertain = True
 
+    def _record_element(self, tag: str, item: dict) -> None:
+        if self.counts[tag] <= MAX_ELEMENTS:
+            self.elements.append(item)
+        elif tag != "a":
+            self.uncertain = True
+
     def _injections(self, value: str) -> None:
         for match in INJECTION_PATTERN.finditer(value):
             self.injection_count += 1
@@ -117,7 +123,7 @@ class _RiskParser(HTMLParser):
             item.update({"inline": not bool(ref), "length": 0, "indicators": [], "excerpt_untrusted": ""})
             self._script = item
             self._script_hash = hashlib.sha256(signature)
-        self._record(self.elements, item)
+        self._record_element(tag, item)
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self.handle_starttag(tag, attrs)

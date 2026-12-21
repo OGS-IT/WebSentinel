@@ -189,7 +189,7 @@ def test_help_readme_is_available_to_authenticated_users(
 ) -> None:
     response = client.get("/api/v1/help/readme")
     assert response.status_code == 200
-    assert response.json()["content"].startswith("# OGS Web Integrity Sentinel (v3.1.0)")
+    assert response.json()["content"].startswith("# OGS Web Integrity Sentinel (v3.1.1)")
 
     _set_signed_session_cookie(
         client,
@@ -2936,10 +2936,60 @@ def test_static_content_risk_features_preserve_scripts_and_diff_context(
     added, removed = split_diff("--- before\n+++ after\n-<script src='https://old.test/x'></script>\n+<iframe src='https://new.test/x'></iframe>\n")
     assert extract_content_features(added, "https://ogs.test")["counts"] == {"iframe": 1}
     assert extract_content_features(removed, "https://ogs.test")["counts"] == {"script": 1}
-    limited = extract_content_features("<iframe src='/x'></iframe>" * 41, "https://ogs.test")
-    assert limited["counts"]["iframe"] == 41
-    assert len(limited["elements"]) == 40 and limited["incomplete"]
+    limited = extract_content_features("<iframe src='/x'></iframe>" * 61, "https://ogs.test")
+    assert limited["counts"]["iframe"] == 61
+    assert len(limited["elements"]) == 60 and limited["incomplete"]
     assert extract_content_features("<script>unterminated", "https://ogs.test")["incomplete"]
+
+
+def test_content_anchor_limit_does_not_hide_other_types() -> None:
+    links = "<a href='/x'>t</a>" * 168
+    result = extract_content_features(links, "https://ogs.test")
+    assert result["counts"]["a"] == 168
+    assert len(result["elements"]) == 60
+    assert result["incomplete"] is False
+    result = extract_content_features(links + '<script>eval("1")</script>', "https://ogs.test")
+    assert result["incomplete"] is False
+    assert any(item.get("type") == "script" and "eval" in item.get("indicators", [])
+               for item in result["elements"])
+
+
+@pytest.mark.parametrize("count, incomplete", [(60, False), (61, True)])
+@pytest.mark.parametrize(
+    "tag, html",
+    [
+        ("iframe", "<iframe src='/x'></iframe>"),
+        ("script", "<script>ok</script>"),
+        ("embed", "<embed src='/x'>"),
+        ("object", "<object data='/x'></object>"),
+        ("form", "<form action='/x'></form>"),
+        ("meta", "<meta http-equiv='refresh' content='0;url=/x'>"),
+    ],
+)
+def test_content_element_limits_per_type(tag: str, html: str, count: int, incomplete: bool) -> None:
+    result = extract_content_features(html * count, "https://ogs.test")
+    assert result["counts"][tag] == count
+    assert len(result["elements"]) == min(count, 60)
+    assert result["incomplete"] is incomplete
+
+
+@pytest.mark.parametrize("count, incomplete", [(60, False), (61, True)])
+def test_content_event_limit(count: int, incomplete: bool) -> None:
+    result = extract_content_features("<div onclick='a()' onmouseover='b()'></div>" * count, "https://ogs.test")
+    assert result["counts"]["events"] == count * 2
+    assert len(result["events"]) == 60
+    assert result["incomplete"] is True
+    single = extract_content_features("<div onclick='a()'></div>" * count, "https://ogs.test")
+    assert single["incomplete"] is incomplete
+    assert len(single["events"]) == min(count, 60)
+
+
+def test_content_other_incomplete_limits() -> None:
+    assert extract_content_features("x" * 1_000_001, "https://ogs.test")["incomplete"]
+    assert extract_content_features("<script>unterminated", "https://ogs.test")["incomplete"]
+    assert extract_content_features("ignore previous instructions " * 61, "https://ogs.test")["incomplete"]
+    domains = ";".join(f"fetch('https://host{i}.example/x')" for i in range(61))
+    assert extract_content_features(f"<script>{domains}</script>", "https://ogs.test")["incomplete"]
 
 
 @pytest.mark.parametrize("case", ["script", "text", "diff", "opaque", "event", "truncated", "missing", "conflict"])
@@ -3283,11 +3333,11 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
     # Health check includes version 2.9.14
     health_resp = client.get("/health")
     assert health_resp.status_code == 200
-    assert health_resp.json()["version"] == "3.1.0"
+    assert health_resp.json()["version"] == "3.1.1"
 
     index_resp = client.get("/")
     assert index_resp.status_code == 200
-    assert "/static/app.js?v=3.1.0" in index_resp.text
+    assert "/static/app.js?v=3.1.1" in index_resp.text
 
     # GET /api/v1/sites/languages returns full catalog (must not collide with /{site_id})
     langs_resp = client.get("/api/v1/sites/languages")
@@ -4198,7 +4248,7 @@ def test_notification_preview_markup_and_site_field_order(client: TestClient) ->
     soup = BeautifulSoup(page_response.text, "html.parser")
     assert soup.find(
         "link",
-        attrs={"rel": "stylesheet", "href": "/static/tailwind.css?v=3.1.0"},
+        attrs={"rel": "stylesheet", "href": "/static/tailwind.css?v=3.1.1"},
     ) is not None
     assert "cdn.tailwindcss.com" not in page_response.text
     tailwind_response = client.get("/static/tailwind.css")
