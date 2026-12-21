@@ -93,6 +93,7 @@ function sentinelApp() {
       simulated_referers_count: 1,
       save_coherent_as_baseline: false,
       consider_suspicious_with_anomalies: true,
+      security_check_policy: "autonomous_evidence_only",
       evaluate_random_languages_with_llm: true,
       is_active: true,
       cron_minute: "0",
@@ -148,6 +149,9 @@ function sentinelApp() {
             result.llm_reasoning.startsWith("Contenuto approvato manualmente")) &&
           (Boolean(result.heuristic_changed) ||
             Number(result.diff_ratio || 0) > 0 ||
+            Boolean(result.security_check?.severe?.length ||
+              result.security_check?.informational?.length ||
+              result.security_check?.removed?.length) ||
             (result.visual_diff_distance !== null &&
               Number(result.visual_diff_distance) > 0))
       );
@@ -716,6 +720,7 @@ function sentinelApp() {
           simulated_referers_count: Number(site.simulated_referers_count ?? 1),
           save_coherent_as_baseline: site.save_coherent_as_baseline ?? false,
           consider_suspicious_with_anomalies: site.consider_suspicious_with_anomalies ?? true,
+          security_check_policy: site.security_check_policy || "autonomous_evidence_only",
           evaluate_random_languages_with_llm:
             site.evaluate_random_languages_with_llm !== undefined &&
             site.evaluate_random_languages_with_llm !== null
@@ -760,6 +765,7 @@ function sentinelApp() {
               simulated_referers_count: Number(freshSite.simulated_referers_count ?? 1),
               save_coherent_as_baseline: freshSite.save_coherent_as_baseline ?? false,
               consider_suspicious_with_anomalies: freshSite.consider_suspicious_with_anomalies ?? true,
+              security_check_policy: freshSite.security_check_policy || "autonomous_evidence_only",
               evaluate_random_languages_with_llm: Boolean(
                 freshSite.evaluate_random_languages_with_llm
               ),
@@ -802,6 +808,7 @@ function sentinelApp() {
           simulated_referers_count: 1,
           save_coherent_as_baseline: false,
           consider_suspicious_with_anomalies: true,
+          security_check_policy: "autonomous_evidence_only",
           evaluate_random_languages_with_llm: true,
           is_active: true,
           cron_minute: "0",
@@ -848,6 +855,7 @@ function sentinelApp() {
         simulated_referers_count: Number(this.siteForm.simulated_referers_count ?? 1),
         save_coherent_as_baseline: Boolean(this.siteForm.save_coherent_as_baseline),
         consider_suspicious_with_anomalies: Boolean(this.siteForm.consider_suspicious_with_anomalies),
+        security_check_policy: this.siteForm.security_check_policy,
         evaluate_random_languages_with_llm: Boolean(
           this.siteForm.evaluate_random_languages_with_llm
         ),

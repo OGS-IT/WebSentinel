@@ -1,8 +1,70 @@
-# OGS Web Integrity Sentinel (v2.9.14)
+# OGS Web Integrity Sentinel (v3.1.1)
 
 Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale multi-lingua e verifica semantica contestuale tramite LLM per i portali web e le piattaforme operative dell'**OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)**.
 
 ---
+
+## Novità della Versione 3.1.0 (Schema DB v19)
+
+- Il nuovo default `autonomous_evidence_only` (**Autonomo - solo evidenze gravi**)
+  viene assegnato a tutti i siti, anche esistenti. Solo i segnali gravi nuovi o
+  variati attivano il fallback LLM per pagina e forzano SUSPICIOUS, anche se il
+  fallback risponde CLEAN; errore o timeout richiedono revisione. Informativi,
+  rimozioni e analisi incomplete non attivano il fallback né forzano da soli.
+- Sono selezionabili anche `disabled`, `evidence_only` (**Tutte le evidenze**) e
+  `autonomous`. Le ultime due usano il fallback per pagina su segnali informativi
+  o incompleti; una sola rimozione non lo attiva. Le rimozioni accompagnano le
+  altre evidenze e restano visibili nel dettaglio. In `evidence_only` il fallback
+  è solo evidenza per il semantico; in `autonomous` il suo errore è fail-closed.
+  La severità è fissa e distinta da `consider_suspicious_with_anomalies`.
+- La migrazione v18 → v19 sovrascrive le policy precedenti: esportare la
+  configurazione prima del rollout se occorre ripristinarla. Dopo backup e arresto
+  usare `python -m app.core.migrations upgrade`. Per il rollback fermare l'app ed
+  eseguire `python -m app.core.migrations downgrade --target-version 18` prima di
+  ripristinare il codice v3.0.0: i valori `autonomous_evidence_only` diventano
+  `autonomous`, mentre gli altri valori correnti restano invariati. Il downgrade
+  non ricostruisce le assegnazioni precedenti all'upgrade; ripristinarle dal backup
+  se necessario. Validare migrazione, configurazioni, traffico Qwen, notifiche e
+  rollback in staging prima del rollout in produzione, poi monitorare gli esiti.
+  Su SQLite, indici o trigger personalizzati sulla colonna policy possono bloccare
+  la migrazione: verificare lo schema e rimuoverli solo dopo backup e valutazione.
+  Una precedente inizializzazione v19 con colonna troppo corta viene corretta senza
+  sovrascrivere le policy correnti.
+- Nel dettaglio scansione le etichette sopra gli input della riga di filtro pagina sono rimosse, mantenendo placeholder e attributi `aria-label`.
+- Nel form sito il campo Security-check usa lo stesso stile del campo lingua statica e sta nella riga immediatamente sopra Pianificazione Scansione (Cron).
+
+## Novità della Versione 3.1.1 (Schema DB v19)
+
+- Corretto il falso positivo di analisi incompleta: i link `<a>` oltre il limite non determinano incompletezza.
+- `MAX_ELEMENTS` è 60 per tipo; per gli altri elementi security-relevant e per gli eventi oltre il limite l'analisi resta incompleta.
+- Lo schema DB resta v19: non è necessaria alcuna migrazione per database già in v19. I database precedenti seguono la catena esistente; il rollback alla v3.1.0 richiede solo il ripristino del codice.
+
+## Novità della Versione 3.0.0 (Schema DB v18)
+
+- `security_check_policy` è configurabile per sito: `disabled` non esegue il controllo;
+  `evidence_only` invia le evidenze all'analisi semantica senza forzare l'esito;
+  `autonomous` può imporre SUSPICIOUS per indicatori severi nuovi o variati e per il
+  risultato del fallback. È distinta da `consider_suspicious_with_anomalies`.
+- Il controllo confronta staticamente HTML corrente e baseline, senza eseguire il
+  contenuto né visitare URL presenti in esso. Il crawler Playwright continua invece
+  a renderizzare le pagine. I dati e gli estratti forniti ai modelli sono non fidati;
+  il rilevamento è euristico e gli input limitati possono richiedere revisione.
+- Per segnali incerti è effettuata una chiamata Qwen **per pagina**, prima della
+  decisione sulla promozione, usando la configurazione del provider esistente.
+  In modalità autonoma un errore o timeout del fallback richiede revisione
+  (fail-closed). Le promozioni automatiche rimangono soggette alla configurazione
+  del sito e non avvengono su risultati forzati SUSPICIOUS. La creazione immediata
+  della prima baseline resta invariata, anche se il controllo la segnala sospetta.
+- La migrazione v17 → v18 imposta `autonomous` per i siti esistenti; la v18 → v19
+  successiva passa tutti i siti al nuovo default `autonomous_evidence_only`. Dopo
+  backup e arresto dell'applicazione usare `python -m app.core.migrations upgrade`.
+  Per il rollback all'ultima versione precedente fermare l'app e usare
+  `python -m app.core.migrations downgrade --target-version 17` prima di ripristinare
+  il codice precedente: policy e report security vengono eliminati. Per tornare solo
+  a v18 la nuova policy viene convertita in `autonomous`, senza alterare gli altri valori.
+  Conservare un backup verificato. Provare migrazione, configurazioni, traffico Qwen,
+  notifiche e rollback in staging; dopo approvazione ripetere il rollout in produzione
+  monitorando revisioni e promozioni delle baseline.
 
 ## Novità della Versione 2.9.14 (Schema DB v17)
 

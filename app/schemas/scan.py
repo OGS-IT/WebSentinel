@@ -1,6 +1,7 @@
 """Pydantic schemas for ScanExecution, ScanPageResult, and baseline approval."""
 
 from datetime import datetime
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
@@ -29,6 +30,8 @@ class ScanPageResultResponse(BaseModel):
     llm_risk_score: int | None = None
     llm_reasoning: str | None = None
     llm_anomalies: list[str] | None = None
+    security_check: dict[str, Any] | None = None
+    final_verdict: str | None = None
     raw_html_path: str
     normalized_text_path: str
     screenshot_path: str

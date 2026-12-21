@@ -17,8 +17,8 @@ logger = logging.getLogger(__name__)
 def filter_discrepant_page_results(page_results: list[ScanPageResult]) -> list[ScanPageResult]:
     return [
         res for res in page_results
-        if res.llm_verdict in {"SUSPICIOUS", "DEFACED"}
-        or (res.heuristic_changed and res.llm_verdict != "COHERENT")
+        if res.final_verdict in {"SUSPICIOUS", "DEFACED"}
+        or (res.heuristic_changed and res.final_verdict != "COHERENT")
     ]
 
 
@@ -101,7 +101,7 @@ def build_scan_notification_email(
     summary_headers = [key for key, _ in summary] + ["Dettaglio"]
     page_headers = [
         "URL Pagina", "Lingua / Ruolo", "HTTP", "Diff % / pHash",
-        "Verdetto LLM", "Risk Score", "Motivazione LLM & Anomalie",
+        "Verdetto finale", "Risk Score", "Motivazione LLM & Anomalie",
     ]
 
     def header_row(headers: list[str]) -> str:
@@ -135,12 +135,15 @@ def build_scan_notification_email(
             diff += f" (pHash: {res.visual_diff_distance})"
         anomalies = [str(item) for item in (res.llm_anomalies or [])]
         reasoning = res.llm_reasoning or ""
+        if res.security_check and res.security_check.get("force_suspicious"):
+            security_reasons = res.security_check.get("fallback_reasons") or []
+            reasoning = "; ".join(filter(None, [reasoning, "Security: revisione richiesta", *security_reasons]))
         fields = [
             ("URL Pagina", res.page_url),
             ("Lingua / Ruolo", f"{res.language} ({language_type})"),
             ("HTTP", str(res.http_status) if res.http_status is not None else "—"),
             ("Diff % / pHash", diff),
-            ("Verdetto LLM", res.llm_verdict or "Non invocato (invariato)"),
+            ("Verdetto finale", res.final_verdict or "Non invocato (invariato)"),
             ("Risk Score", f"{res.llm_risk_score} / 100" if res.llm_risk_score is not None else "—"),
             ("Motivazione LLM & Anomalie", "; ".join([reasoning] + anomalies).strip("; ") or "—"),
         ]

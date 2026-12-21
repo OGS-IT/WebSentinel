@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from pathlib import Path
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -12,23 +13,36 @@ from app.core.locales import DEFAULT_STATIC_LANGUAGE, is_supported_locale
 from app.models.domain import DistributionList, MonitoredSite, ScanExecution, ScanPageResult, utcnow
 from app.services.crawler import crawl_site
 from app.services.detector import evaluate_page_against_baseline, save_static_baseline
+from app.services.content_risk_features import MAX_INPUT_CHARS
 from app.services.email_notifier import send_scan_alert_email, should_send_scan_notification
-from app.services.llm_analyzer import analyze_with_qwen
+from app.services.llm_analyzer import analyze_security_with_qwen, analyze_with_qwen
+from app.services.security_check import check_page_security
 
 logger = logging.getLogger(__name__)
 ACTIVE_SCAN_CANCEL_EVENTS: dict[int, asyncio.Event] = {}
 CANCELLED_SCAN_MESSAGE = "Scansione interrotta manualmente dall'operatore."
 
 
+def _read_security_html(path: str | None) -> str | None:
+    if not path:
+        return None
+    try:
+        with Path(path).open("r", encoding="utf-8") as file:
+            return file.read(MAX_INPUT_CHARS + 1)
+    except (OSError, UnicodeError) as exc:
+        logger.warning("HTML security non disponibile %s: %s", path, exc)
+        return None
+
+
 def compute_overall_verdict(page_results: list[ScanPageResult]) -> str:
     """Aggregate individual page results into CLEAN | WARNING | ALERT."""
     has_warning = False
     for res in page_results:
-        if res.llm_verdict == "DEFACED":
+        if res.final_verdict == "DEFACED":
             return "ALERT"
-        if res.llm_verdict == "SUSPICIOUS":
+        if res.final_verdict == "SUSPICIOUS":
             has_warning = True
-        elif res.heuristic_changed and res.llm_verdict != "COHERENT":
+        elif res.heuristic_changed and res.final_verdict != "COHERENT":
             has_warning = True
     return "WARNING" if has_warning else "CLEAN"
 
@@ -251,12 +265,60 @@ async def execute_scan_background(scan_id: int) -> None:
                 return
             evaluation = evaluate_page_against_baseline(db=db, site=site, artifact=artifact)
 
+            security_report = None
+            if site.security_check_policy != "disabled":
+                current_html = _read_security_html(artifact.raw_html_path)
+                baseline_expected = not evaluation.is_baseline_created and bool(
+                    evaluation.baseline_raw_html_path or evaluation.baseline_content_hash
+                )
+                baseline_html = (
+                    _read_security_html(evaluation.baseline_raw_html_path)
+                    if baseline_expected else None
+                )
+                security_report = check_page_security(
+                    policy=site.security_check_policy,
+                    page_url=artifact.page_url,
+                    current_html=current_html,
+                    baseline_html=baseline_html,
+                    baseline_unavailable=baseline_expected and baseline_html is None,
+                )
+                if security_report and security_report["fallback_required"]:
+                    if await cancel_if_requested():
+                        return
+                    try:
+                        security_analysis = await analyze_security_with_qwen(
+                            page_url=artifact.page_url, report=security_report,
+                            current_html=current_html, baseline_html=baseline_html,
+                        )
+                        security_report["fallback_verdict"] = security_analysis.verdict
+                        security_report["fallback_reasons"] = security_analysis.reasons
+                        if site.security_check_policy in ("autonomous", "autonomous_evidence_only") and security_analysis.verdict == "SUSPICIOUS":
+                            security_report["force_suspicious"] = True
+                    except Exception as exc:
+                        logger.exception("Fallback security fallito per %s [%s]", artifact.page_url, artifact.language)
+                        security_report["fallback_error"] = type(exc).__name__
+                        security_report["fallback_reasons"] = ["Fallback security non disponibile: revisione manuale."]
+                        if site.security_check_policy in ("autonomous", "autonomous_evidence_only"):
+                            security_report["force_suspicious"] = True
+                    if await cancel_if_requested():
+                        return
+                logger.info(
+                    "Security scan=%s pagina=%s policy=%s forcing=%s",
+                    scan.id, artifact.page_url, site.security_check_policy,
+                    bool(security_report and security_report["force_suspicious"]),
+                )
+
             llm_verdict: str | None = None
             llm_risk_score: int | None = None
             llm_reasoning: str | None = None
             llm_anomalies: list[str] | None = None
 
-            if evaluation.should_invoke_llm:
+            security_needs_semantic = bool(
+                security_report and site.security_check_policy == "evidence_only"
+                and (security_report["severe"] or security_report["requires_review_with_removals"])
+            )
+            semantic_invoked = evaluation.should_invoke_llm or security_needs_semantic
+            if semantic_invoked:
                 if await cancel_if_requested():
                     return
                 is_random_comparison = artifact.language != reference_language
@@ -276,6 +338,7 @@ async def execute_scan_background(scan_id: int) -> None:
                     diff_patch_text=evaluation.diff_patch_text,
                     is_initial_cloaking_check=evaluation.is_baseline_created,
                     is_random_language_comparison=is_random_comparison,
+                    security_evidence=security_report,
                 )
                 llm_verdict = llm_analysis.verdict
                 llm_risk_score = llm_analysis.risk_score
@@ -295,11 +358,12 @@ async def execute_scan_background(scan_id: int) -> None:
                 heuristic_changed=evaluation.heuristic_changed,
                 diff_ratio=evaluation.diff_ratio,
                 visual_diff_distance=evaluation.visual_diff_distance,
-                llm_invoked=evaluation.should_invoke_llm,
+                llm_invoked=semantic_invoked,
                 llm_verdict=llm_verdict,
                 llm_risk_score=llm_risk_score,
                 llm_reasoning=llm_reasoning,
                 llm_anomalies=llm_anomalies,
+                security_check=security_report,
                 raw_html_path=artifact.raw_html_path,
                 normalized_text_path=artifact.normalized_text_path,
                 screenshot_path=artifact.screenshot_path,
@@ -319,6 +383,7 @@ async def execute_scan_background(scan_id: int) -> None:
                 site.save_coherent_as_baseline
                 and evaluation.should_invoke_llm
                 and llm_verdict == "COHERENT"
+                and not (security_report and security_report["force_suspicious"])
                 and not evaluation.is_baseline_created
             ):
                 save_static_baseline(db, site, page_result, artifact.normalized_text, "auto-coherent")
