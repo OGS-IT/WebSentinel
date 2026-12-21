@@ -1,5 +1,7 @@
 """Bounded, non-executing extraction of untrusted page and diff evidence."""
 
+import hashlib
+import json
 import logging
 import re
 from html.parser import HTMLParser
@@ -22,6 +24,9 @@ PATTERNS = {
     "fromCharCode": re.compile(r"\bfromCharCode\s*\(", re.I),
     "document.cookie": re.compile(r"\bdocument\s*\.\s*cookie\b", re.I),
     "innerHTML": re.compile(r"\binnerHTML\b", re.I),
+    "document.DOM": re.compile(
+        r"\bdocument\s*\.\s*(?:write|createElement|getElementById|querySelector(?:All)?)\s*\(", re.I
+    ),
     "fetch": re.compile(r"\bfetch\s*\(", re.I),
     "xhr": re.compile(r"\bXMLHttpRequest\b", re.I),
     "obfuscated": re.compile(r"(?:\\x[0-9a-f]{2}){8,}|(?:\\u[0-9a-f]{4}){8,}|[A-Za-z0-9+/]{200,}={0,2}", re.I),
@@ -59,6 +64,7 @@ class _RiskParser(HTMLParser):
         self.injection_samples: list[str] = []
         self.uncertain = False
         self._script: dict[str, object] | None = None
+        self._script_hash = None
 
     def _record(self, collection: list, item: dict) -> None:
         if len(collection) < MAX_ELEMENTS:
@@ -84,6 +90,7 @@ class _RiskParser(HTMLParser):
                     "name": name,
                     "value_untrusted": _excerpt(value),
                     "indicators": _signals(value),
+                    "fingerprint": hashlib.sha256(value.encode("utf-8")).hexdigest(),
                 })
         if tag not in {"script", "iframe", "embed", "object", "a", "form", "meta"}:
             return
@@ -99,12 +106,17 @@ class _RiskParser(HTMLParser):
             "domain": domain, "external": bool(domain and domain != self.page_domain),
             "script_or_data_url": ref.strip().lower().startswith(("javascript:", "data:")),
         }
+        signature = json.dumps(
+            [tag, sorted((name, value or "") for name, value in attrs)], ensure_ascii=True
+        ).encode("utf-8")
+        item["fingerprint"] = hashlib.sha256(signature).hexdigest()
         for name in ("width", "height", "sandbox", "allow", "method"):
             if name in values:
                 item[name] = _excerpt(values[name])
         if tag == "script":
             item.update({"inline": not bool(ref), "length": 0, "indicators": [], "excerpt_untrusted": ""})
             self._script = item
+            self._script_hash = hashlib.sha256(signature)
         self._record(self.elements, item)
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -114,20 +126,25 @@ class _RiskParser(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         if tag == "script":
             self._script = None
+            self._script_hash = None
 
     def handle_data(self, data: str) -> None:
         self._injections(data)
         if self._script is None:
             return
         self._script["length"] = int(self._script["length"]) + len(data)
+        if self._script_hash is not None:
+            self._script_hash.update(data.encode("utf-8"))
+            self._script["fingerprint"] = self._script_hash.hexdigest()
         self._script["indicators"] = sorted(set(self._script["indicators"]) | set(_signals(data)))
         self._script["excerpt_untrusted"] = _excerpt(str(self._script["excerpt_untrusted"]) + data)
         domains = sorted({
             domain for url in URL_PATTERN.findall(data)
             if (domain := _domain(url, self.page_url)) and domain != self.page_domain
         })
-        self._script["external_domains"] = domains[:MAX_ELEMENTS]
-        if len(domains) > MAX_ELEMENTS:
+        all_domains = sorted(set(self._script.get("external_domains", [])) | set(domains))
+        self._script["external_domains"] = all_domains[:MAX_ELEMENTS]
+        if len(all_domains) > MAX_ELEMENTS:
             self.uncertain = True
 
 

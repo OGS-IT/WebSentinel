@@ -92,6 +92,9 @@ class MonitoredSite(Base):
     consider_suspicious_with_anomalies: Mapped[bool] = mapped_column(
         Boolean, default=True, server_default="1", nullable=False
     )
+    security_check_policy: Mapped[str] = mapped_column(
+        String(32), default="autonomous_evidence_only", server_default="autonomous_evidence_only", nullable=False
+    )
     evaluate_random_languages_with_llm: Mapped[bool] = mapped_column(
         Boolean, default=True, nullable=False
     )
@@ -270,6 +273,7 @@ class ScanPageResult(Base):
     llm_risk_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
     llm_reasoning: Mapped[str | None] = mapped_column(Text, nullable=True)
     llm_anomalies: Mapped[list[Any] | None] = mapped_column(JSON, nullable=True)
+    security_check: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     raw_html_path: Mapped[str] = mapped_column(String(512), nullable=False)
     normalized_text_path: Mapped[str] = mapped_column(String(512), nullable=False)
     screenshot_path: Mapped[str] = mapped_column(String(512), nullable=False)
@@ -287,3 +291,14 @@ class ScanPageResult(Base):
     scan: Mapped["ScanExecution"] = relationship(
         "ScanExecution", back_populates="page_results"
     )
+
+    @property
+    def final_verdict(self) -> str | None:
+        if self.llm_verdict == "DEFACED":
+            return "DEFACED"
+        report = self.security_check or {}
+        if report.get("force_suspicious") and not report.get("manually_approved"):
+            return "SUSPICIOUS"
+        if self.heuristic_changed and not self.llm_verdict:
+            return "SUSPICIOUS"
+        return self.llm_verdict

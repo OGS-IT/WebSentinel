@@ -250,6 +250,8 @@ def get_scan_detail(
                 llm_risk_score=item.llm_risk_score,
                 llm_reasoning=item.llm_reasoning,
                 llm_anomalies=item.llm_anomalies,
+                security_check=item.security_check,
+                final_verdict=item.final_verdict,
                 raw_html_path=item.raw_html_path,
                 normalized_text_path=item.normalized_text_path,
                 screenshot_path=item.screenshot_path,
@@ -379,6 +381,10 @@ def approve_page_as_baseline(
                 page_result.visual_diff_distance is None
                 or int(page_result.visual_diff_distance) == 0
             )
+            and not (
+                page_result.security_check
+                and any(page_result.security_check.get(key) for key in ("severe", "informational", "removed"))
+            )
         )
     ):
         raise HTTPException(
@@ -405,6 +411,8 @@ def approve_page_as_baseline(
         f"Contenuto approvato manualmente come nuova baseline da {current_user.email}."
     )
     page_result.llm_anomalies = []
+    if page_result.security_check:
+        page_result.security_check = {**page_result.security_check, "manually_approved": True}
     db.flush()
 
     sibling_results = (
