@@ -17,7 +17,7 @@ from app.models.domain import DistributionList, SchemaVersion, utcnow
 
 logger = logging.getLogger(__name__)
 
-TARGET_SCHEMA_VERSION: int = 17
+TARGET_SCHEMA_VERSION: int = 19
 BASELINE_V1_DESCRIPTION: str = "Baseline v1.0.0 schema"
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -750,6 +750,86 @@ def _downgrade_v17_to_v16(conn: Connection, inspector: Inspector) -> None:
         conn.execute(text("DELETE FROM schema_versions WHERE version = :ver"), {"ver": 17})
 
 
+def _upgrade_v17_to_v18(conn: Connection, inspector: Inspector) -> None:
+    _ = inspector
+    add_column(conn, "monitored_sites", "security_check_policy",
+               "VARCHAR(20) NOT NULL DEFAULT 'autonomous'")
+    if column_exists(conn, "monitored_sites", "security_check_policy"):
+        conn.execute(text(
+            "UPDATE monitored_sites SET security_check_policy = 'autonomous' "
+            "WHERE security_check_policy IS NULL"
+        ))
+    add_column(conn, "scan_page_results", "security_check", "JSON NULL", "TEXT NULL")
+
+
+def _downgrade_v18_to_v17(conn: Connection, inspector: Inspector) -> None:
+    _ = inspector
+    drop_column(conn, "scan_page_results", "security_check")
+    drop_column(conn, "monitored_sites", "security_check_policy")
+    if table_exists(conn, "schema_versions"):
+        conn.execute(text("DELETE FROM schema_versions WHERE version = :ver"), {"ver": 18})
+
+
+def _set_security_policy_definition(
+    conn: Connection, *, upgrade: bool, backfill_existing: bool = True,
+) -> None:
+    if not column_exists(conn, "monitored_sites", "security_check_policy"):
+        return
+    default = "autonomous_evidence_only" if upgrade else "autonomous"
+    if conn.dialect.name in {"mysql", "mariadb"}:
+        if not upgrade:
+            conn.execute(text(
+                "UPDATE monitored_sites SET security_check_policy = 'autonomous' "
+                "WHERE security_check_policy = 'autonomous_evidence_only'"
+            ))
+        modify_column(conn, "monitored_sites", "security_check_policy",
+                      f"VARCHAR(32) NOT NULL DEFAULT '{default}'")
+        if upgrade and backfill_existing:
+            conn.execute(text("UPDATE monitored_sites SET security_check_policy = 'autonomous_evidence_only'"))
+        return
+
+    # SQLite cannot alter a column definition; preserve the remaining table schema.
+    temporary = "security_check_policy_v19_tmp"
+    if column_exists(conn, "monitored_sites", temporary):
+        raise RuntimeError(f"Colonna temporanea inattesa: monitored_sites.{temporary}")
+    with conn.begin_nested():
+        add_column(conn, "monitored_sites", temporary, f"VARCHAR(32) NOT NULL DEFAULT '{default}'")
+        if upgrade and backfill_existing:
+            conn.execute(text(
+                "UPDATE monitored_sites SET security_check_policy_v19_tmp = 'autonomous_evidence_only'"
+            ))
+        elif upgrade:
+            conn.execute(text(
+                "UPDATE monitored_sites SET security_check_policy_v19_tmp = security_check_policy"
+            ))
+        else:
+            conn.execute(text(
+                "UPDATE monitored_sites SET security_check_policy_v19_tmp = "
+                "CASE WHEN security_check_policy = 'autonomous_evidence_only' THEN 'autonomous' "
+                "ELSE security_check_policy END"
+            ))
+        drop_column(conn, "monitored_sites", "security_check_policy")
+        conn.execute(text(
+            "ALTER TABLE monitored_sites RENAME COLUMN security_check_policy_v19_tmp TO security_check_policy"
+        ))
+
+
+def _upgrade_v18_to_v19(conn: Connection, inspector: Inspector) -> None:
+    _ = inspector
+    already_applied = table_exists(conn, "schema_versions") and conn.execute(
+        text("SELECT 1 FROM schema_versions WHERE version = 19")
+    ).scalar() is not None
+    if not already_applied:
+        _set_security_policy_definition(conn, upgrade=True)
+
+
+def _downgrade_v19_to_v18(conn: Connection, inspector: Inspector) -> None:
+    _ = inspector
+    _set_security_policy_definition(conn, upgrade=False)
+    if table_exists(conn, "schema_versions"):
+        conn.execute(text("DELETE FROM schema_versions WHERE version = :ver"), {"ver": 19})
+
+
 MIGRATIONS: list[MigrationRevision] = [
     MigrationRevision(
         version=2,
@@ -846,6 +926,18 @@ MIGRATIONS: list[MigrationRevision] = [
         description="Add per-site policy for suspicious LLM review reasons",
         upgrade=_upgrade_v16_to_v17,
         downgrade=_downgrade_v17_to_v16,
+    ),
+    MigrationRevision(
+        version=18,
+        description="Add per-site security policy and per-page security reports",
+        upgrade=_upgrade_v17_to_v18,
+        downgrade=_downgrade_v18_to_v17,
+    ),
+    MigrationRevision(
+        version=19,
+        description="Change default security-check policy to autonomous_evidence_only",
+        upgrade=_upgrade_v18_to_v19,
+        downgrade=_downgrade_v19_to_v18,
     ),
 ]
 
@@ -968,6 +1060,21 @@ def run_migrations(
                 description=migration.description,
             )
             current_version = migration.version
+
+        # A previously stamped v19 may have the original short column/default.
+        if current_version == 19 and target_version >= 19 and table_exists(conn, "monitored_sites"):
+            columns = inspect(conn).get_columns("monitored_sites")
+            policy_column = next((col for col in columns if col["name"] == "security_check_policy"), None)
+            if policy_column is None:
+                raise RuntimeError("Schema v19 incompleto: security_check_policy mancante.")
+            length = getattr(policy_column["type"], "length", None)
+            default = str(policy_column.get("default") or "").strip("'\"()")
+            if (
+                length is None or length < len("autonomous_evidence_only")
+                or default != "autonomous_evidence_only" or policy_column.get("nullable", True)
+            ):
+                logger.warning("Correzione definizione security_check_policy v19 senza modificare i valori.")
+                _set_security_policy_definition(conn, upgrade=True, backfill_existing=False)
 
         # Ensure any newly added tables in metadata also exist
         tables = [

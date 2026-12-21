@@ -108,6 +108,7 @@ def _enrich_site_response(db: Session, site: MonitoredSite) -> SiteResponse:
         simulated_referers_count=site.simulated_referers_count,
         save_coherent_as_baseline=site.save_coherent_as_baseline,
         consider_suspicious_with_anomalies=bool(site.consider_suspicious_with_anomalies),
+        security_check_policy=site.security_check_policy,
         evaluate_random_languages_with_llm=bool(site.evaluate_random_languages_with_llm),
         is_active=bool(site.is_active),
         scan_interval_minutes=site.scan_interval_minutes,
@@ -368,6 +369,7 @@ def create_site(
         simulated_referers_count=payload.simulated_referers_count,
         save_coherent_as_baseline=payload.save_coherent_as_baseline,
         consider_suspicious_with_anomalies=bool(payload.consider_suspicious_with_anomalies),
+        security_check_policy=payload.security_check_policy,
         evaluate_random_languages_with_llm=bool(payload.evaluate_random_languages_with_llm),
         is_active=bool(payload.is_active),
         scan_interval_minutes=payload.scan_interval_minutes,
@@ -419,6 +421,8 @@ def update_site(
         )
 
     update_data = payload.model_dump(exclude_unset=True)
+    if "security_check_policy" in update_data and update_data["security_check_policy"] is None:
+        raise HTTPException(status_code=422, detail="security_check_policy non può essere null.")
     cron_fields = ("cron_minute", "cron_hour", "cron_day", "cron_month", "cron_day_of_week")
     for field in cron_fields:
         if field in update_data and update_data[field] is None:
