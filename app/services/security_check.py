@@ -11,7 +11,13 @@ from app.services.content_risk_features import (
     extract_content_features,
 )
 
-SecurityPolicy = Literal["disabled", "evidence_only", "autonomous", "autonomous_evidence_only"]
+SecurityPolicy = Literal[
+    "disabled",
+    "evidence_only",
+    "autonomous",
+    "autonomous_evidence_only",
+    "severe_only_llm",
+]
 SEVERE_SCRIPT_INDICATORS = frozenset({"eval", "atob", "fromCharCode", "obfuscated"})
 
 
@@ -45,7 +51,12 @@ def check_page_security(
     """
     if policy == "disabled":
         return None
-    if policy not in {"evidence_only", "autonomous", "autonomous_evidence_only"}:
+    if policy not in {
+        "evidence_only",
+        "autonomous",
+        "autonomous_evidence_only",
+        "severe_only_llm",
+    }:
         raise ValueError(f"Unknown security-check policy: {policy}")
 
     current = extract_content_features(current_html or "", page_url)
@@ -113,6 +124,7 @@ def check_page_security(
         "fallback_required": bool(
             (policy == "autonomous" and (informational or removed or incomplete))
             or (policy == "autonomous_evidence_only" and bool(severe))
+            or (policy == "severe_only_llm" and bool(severe))
         ),
         "force_suspicious": policy in ("autonomous", "autonomous_evidence_only") and bool(severe),
     }

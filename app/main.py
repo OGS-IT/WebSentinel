@@ -1,6 +1,7 @@
 """Main FastAPI application entrypoint with Windows 11 ProactorEventLoop compatibility."""
 
 import asyncio
+import logging
 import sys
 
 # CRITICAL FOR WINDOWS 11 + PLAYWRIGHT + UVICORN --RELOAD:
@@ -23,12 +24,14 @@ from app.api.v1 import auth, distribution_lists, help, scans, sites
 from app.core.config import get_settings
 from app.core.database import SessionLocal, engine, init_db
 from app.core.migrations import get_current_schema_version
+from app.services.artifact_cleanup import recover_artifact_cleanups
 from app.services.scanner_service import cleanup_stale_running_scans
 from app.services.scheduler import sentinel_scheduler
 
 BASE_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = BASE_DIR / "templates"
 STATIC_DIR = BASE_DIR / "static"
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -37,6 +40,15 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     _ = settings.artifacts_base_path
     init_db()
+    db = SessionLocal()
+    try:
+        try:
+            recover_artifact_cleanups(db, settings.artifacts_base_path)
+        except Exception:
+            logger.exception("Artifact cleanup recovery failed during startup.")
+            db.rollback()
+    finally:
+        db.close()
     db = SessionLocal()
     try:
         cleanup_stale_running_scans(db)
@@ -59,7 +71,7 @@ def create_app() -> FastAPI:
             "Sistema di monitoraggio anti-defacement e verifica dell'integrità dei siti web "
             "istituzionali e portali di interscambio dati per OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)."
         ),
-        version="3.1.1",
+        version="3.1.5",
         lifespan=lifespan,
     )
 

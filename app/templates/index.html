@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>OGS Web Integrity Sentinel</title>
-  <link rel="stylesheet" href="/static/tailwind.css?v=3.1.1" />
+  <link rel="stylesheet" href="/static/tailwind.css?v=3.1.5" />
   <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.3/dist/cdn.min.js"></script>
   <style>
     [x-cloak] { display: none !important; }
@@ -793,7 +793,7 @@
                 <p class="text-xs text-slate-700 mt-3"><strong>Verdetto finale pagina:</strong> <span x-text="selectedPageResult.final_verdict || 'Nessun verdetto LLM'"></span></p>
                 <p class="text-xs text-slate-700 mt-3">
                   <strong>Security:</strong>
-                  <span x-text="selectedPageResult.security_check ? ('eseguito (' + selectedPageResult.security_check.policy + ')' + (selectedPageResult.security_check.force_suspicious ? ' · revisione richiesta' : '') + (selectedPageResult.security_check.manually_approved ? ' · approvato manualmente' : '')) : 'disabilitato o dato storico non disponibile'"></span>
+                  <span x-text="selectedPageResult.security_check ? ('eseguito (' + securityPolicyLabel(selectedPageResult.security_check.policy) + ')' + (selectedPageResult.security_check.force_suspicious ? ' · revisione richiesta' : '') + (selectedPageResult.security_check.manually_approved ? ' · approvato manualmente' : '')) : 'disabilitato o dato storico non disponibile'"></span>
                   <span x-show="selectedPageResult.security_check" x-text="selectedPageResult.security_check ? ' · segnali severi: ' + selectedPageResult.security_check.severe.length + ', informativi: ' + selectedPageResult.security_check.informational.length + ', rimossi: ' + (selectedPageResult.security_check.removed?.length || 0) + (selectedPageResult.security_check.incomplete ? ' · analisi incompleta' : '') : ''"></span>
                 </p>
                 <p class="text-xs text-slate-700" x-show="selectedPageResult.security_check?.fallback_reasons?.length" x-text="selectedPageResult.security_check?.fallback_reasons?.join('; ')"></p>
@@ -1275,11 +1275,12 @@
           >
             <option value="disabled">Disabilitato</option>
             <option value="evidence_only">Tutte le evidenze</option>
+            <option value="severe_only_llm">Solo evidenze gravi con LLM</option>
             <option value="autonomous">Autonomo</option>
             <option value="autonomous_evidence_only">Autonomo - solo evidenze gravi</option>
           </select>
           <p class="mt-1 text-[11px] text-slate-500">
-            Disabilitato: nessun controllo. Tutte le evidenze: decide l'LLM semantico. Autonomo: i rischi security possono richiedere revisione con fallback per segnali incerti. Autonomo - solo evidenze gravi: non usa il fallback per informativi o rimozioni; gli esiti gravi forzano SUSPICIOUS come l'Autonomo.
+            Disabilitato: nessun controllo. Tutte le evidenze: decide l'LLM semantico. Solo evidenze gravi con LLM: il fallback parte solo sui segnali gravi e il verdetto segue la sua risposta; informativi, rimozioni e analisi incomplete non lo attivano. Autonomo: i rischi security possono richiedere revisione con fallback per segnali incerti. Autonomo - solo evidenze gravi: non usa il fallback per informativi o rimozioni; gli esiti gravi forzano SUSPICIOUS come l'Autonomo.
           </p>
         </div>
 
@@ -1452,6 +1453,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=3.1.1"></script>
+  <script src="/static/app.js?v=3.1.5"></script>
 </body>
 </html>

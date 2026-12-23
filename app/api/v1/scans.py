@@ -412,7 +412,12 @@ def approve_page_as_baseline(
     )
     page_result.llm_anomalies = []
     if page_result.security_check:
-        page_result.security_check = {**page_result.security_check, "manually_approved": True}
+        page_result.security_check = {
+            **page_result.security_check,
+            "manually_approved": True,
+            "severe_override": False,
+            "force_suspicious": False,
+        }
     db.flush()
 
     sibling_results = (

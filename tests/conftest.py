@@ -57,6 +57,7 @@ def client(
     monkeypatch.setattr("app.main.init_db", lambda: None)
     monkeypatch.setattr("app.main.SessionLocal", lambda: db_session)
     monkeypatch.setattr("app.main.get_settings", lambda: test_settings)
+    monkeypatch.setattr("app.api.v1.sites.get_settings", lambda: test_settings)
     monkeypatch.setattr("app.main.sentinel_scheduler.start", lambda: None)
     monkeypatch.setattr("app.main.sentinel_scheduler.shutdown", lambda: None)
     monkeypatch.setattr("app.api.v1.sites.sentinel_scheduler.sync_site_job", lambda site: None)

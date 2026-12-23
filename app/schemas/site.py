@@ -58,7 +58,7 @@ class SiteBase(BaseModel):
     simulated_referers_count: int = Field(default=1, ge=0, le=20)
     save_coherent_as_baseline: bool = Field(default=False)
     consider_suspicious_with_anomalies: bool = Field(default=True)
-    security_check_policy: Literal["disabled", "evidence_only", "autonomous", "autonomous_evidence_only"] = "autonomous_evidence_only"
+    security_check_policy: Literal["disabled", "evidence_only", "severe_only_llm", "autonomous", "autonomous_evidence_only"] = "autonomous_evidence_only"
     evaluate_random_languages_with_llm: bool = Field(default=True)
     is_active: bool = Field(default=True)
     scan_interval_minutes: int = Field(default=60, ge=1, le=10080)
@@ -126,7 +126,7 @@ class SiteUpdate(BaseModel):
     simulated_referers_count: int | None = Field(default=None, ge=0, le=20)
     save_coherent_as_baseline: bool | None = None
     consider_suspicious_with_anomalies: bool | None = None
-    security_check_policy: Literal["disabled", "evidence_only", "autonomous", "autonomous_evidence_only"] | None = None
+    security_check_policy: Literal["disabled", "evidence_only", "severe_only_llm", "autonomous", "autonomous_evidence_only"] | None = None
     evaluate_random_languages_with_llm: bool | None = None
     is_active: bool | None = None
     scan_interval_minutes: int | None = Field(default=None, ge=1, le=10080)

@@ -133,6 +133,31 @@ def test_fallback_depends_on_policy_and_signal(
     assert report["force_suspicious"] is expected_force
 
 
+@pytest.mark.parametrize(
+    "html,baseline,expected_fallback,expected_review",
+    [
+        ('<script>eval(1)</script>', "", True, False),
+        ('<a href="https://outside.example">link</a>', "", False, True),
+        (None, "", False, True),
+        ("<p>same</p>", '<script>eval(1)</script>', False, False),
+    ],
+)
+def test_severe_only_llm_falls_back_only_for_new_severe_evidence(
+    html: str | None,
+    baseline: str,
+    expected_fallback: bool,
+    expected_review: bool,
+):
+    report = check(html, baseline, "severe_only_llm")
+    assert report is not None
+    assert report["fallback_required"] is expected_fallback
+    assert report["force_suspicious"] is False
+    assert report["requires_review"] is expected_review
+    assert report["requires_review_with_removals"] is (
+        expected_review or bool(report["removed"])
+    )
+
+
 def test_new_policy_does_not_fallback_on_incomplete_evidence_alone():
     report = check(None, policy="autonomous_evidence_only")
     assert report is not None and report["incomplete"]

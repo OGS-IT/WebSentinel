@@ -1,5 +1,5 @@
 /**
- * OGS Web Integrity Sentinel (v2.9.14) - Alpine.js SPA Controller
+ * OGS Web Integrity Sentinel (v3.1.5) - Alpine.js SPA Controller
  * Consumes exclusively /api/v1/* endpoints.
  */
 function sentinelApp() {
@@ -1328,6 +1328,16 @@ function sentinelApp() {
         default:
           return "bg-slate-100 text-slate-600 border-slate-200";
       }
+    },
+
+    securityPolicyLabel(policy) {
+      return {
+        disabled: "Disabilitato",
+        evidence_only: "Tutte le evidenze",
+        severe_only_llm: "Solo evidenze gravi con LLM",
+        autonomous: "Autonomo",
+        autonomous_evidence_only: "Autonomo - solo evidenze gravi",
+      }[policy] || policy;
     },
 
     scanRandomLanguageCount(scan) {

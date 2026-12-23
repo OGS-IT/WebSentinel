@@ -139,9 +139,9 @@ class Settings(BaseSettings):
     @property
     def artifacts_base_path(self) -> Path:
         """Return resolved cross-platform Path to the artifacts directory."""
-        path = Path(self.ARTIFACTS_DIR)
+        path = Path(self.ARTIFACTS_DIR).expanduser()
         path.mkdir(parents=True, exist_ok=True)
-        return path
+        return path.resolve()
 
 
 @lru_cache

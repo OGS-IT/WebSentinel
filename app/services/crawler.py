@@ -465,7 +465,7 @@ async def capture_page_for_language(
 ) -> CrawledPageArtifact:
     """Render a single page with explicit locale & Accept-Language and save HTML, text, and PNG."""
     settings = get_settings()
-    base_dir = artifacts_root or settings.artifacts_base_path
+    base_dir = (artifacts_root or settings.artifacts_base_path).resolve()
 
     url_hash = hashlib.sha256(page_url.encode("utf-8")).hexdigest()[:16]
     agent = simulated_agent or DEFAULT_USER_AGENT

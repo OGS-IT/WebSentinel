@@ -1,6 +1,154 @@
-# OGS Web Integrity Sentinel (v3.1.1)
+# OGS Web Integrity Sentinel (v3.1.5)
 
 Sistema istituzionale di monitoraggio **anti-defacement**, analisi differenziale multi-lingua e verifica semantica contestuale tramite LLM per i portali web e le piattaforme operative dell'**OGS (Istituto Nazionale di Oceanografia e di Geofisica Sperimentale)**.
+
+---
+
+## Novità della Versione 3.1.5 (Schema DB v19)
+
+- Separati gli errori pre-commit del cleanup: un path relativo legacy non
+  risolvibile produce `409 Conflict` senza commit o staging; un errore di
+  sicurezza dello staging produce `500` e tenta il restore dei move parziali.
+  Se il restore non è completo, lo staging resta per la recovery. Questi casi
+  pre-commit non registrano `cleanup_pending`.
+- Il fix 3.1.4 per i path artifact relativi resta invariato. La purga fallita
+  dopo un commit riuscito continua a restituire `200`/`204`, registra
+  `cleanup_pending` nei log e conserva lo staging per la recovery.
+- `cleanup_pending` resta esclusivamente nei log post-commit e non è un campo
+  delle risposte API.
+- App **3.1.5**, schema **v19** invariato, nessuna migrazione e nessun campo API
+  nuovo; nessuna modifica UI né a `tailwind.css`. Asset cache-buster CSS/JS
+  aggiornati a `?v=3.1.5`.
+- Rollback app-only 3.1.5 → 3.1.4: procedere solo dopo aver verificato che non
+  ci siano staging pendenti o interventi manuali da completare. Non eseguire
+  downgrade dello schema.
+
+### Separazione release
+
+| Versione | File e hunk/intervallo consegnato | Contenuto |
+|---|---|---|
+| 3.1.2 preesistente | `security_check.py:19,58,127-129`; `scanner_service.py:351-379,440-450`; `scans.py:418-419`; `schemas/site.py:61,129`; test `severe_only_llm`. | Baseline già presente nel working tree; non riscritta né inclusa nei patch 3.1.3–3.1.5. |
+| 3.1.3 | `artifact_cleanup.py:423-620` (`ArtifactCleanup` lifecycle e `recover_artifact_cleanups()`); `sites.py:223-357,563-660` (stage/commit/purge di `cleanup_site_history()` e `delete_site()`); `main.py:38-63` (`lifespan()` recovery); `app.js:1-3`, `index.html:7,1456` (riferimenti versione/cache); `tests/test_artifact_cleanup_transaction.py:466-654,681-715` (purge, recovery, manifest, lock e rollback); `README.md:68-111` (sezione, matrice e tracciabilità). | Transazione artifact stage → commit → purge e recovery. |
+| 3.1.4 | `config.py:140-144` (`artifacts_base_path`); `crawler.py:456-469` (`capture_page_for_language`); `artifact_cleanup.py:132-266` (resolver e raccolta path), `451-528` (`_target_paths()`, `_externally_referenced_paths()` e preflight di `stage()`); `sites.py:301-313,608-620` (preflight 409); `main.py:74`, `app.js:2`, `index.html:7,1456`; test relativi in `tests/test_artifact_cleanup_transaction.py:76-153,416-465` e `test_detector_and_api.py:1224-1259,1260-1502,1644`; `README.md:35-65,92-101`. | Root assoluta, path nuovi assoluti e compatibilità sicura con path relativi legacy. |
+| 3.1.5 | `artifact_cleanup.py:48-50,522-528,565-573` (`ArtifactCleanupPreflightError`, errore preflight e restore incompleto); `sites.py:301-337,608-647` (catch 409/500 nei due endpoint); `tests/test_artifact_cleanup_transaction.py:116-153,154-300,655-680`; `main.py:74`, `app.js:2`, `index.html:7,1456`, `test_detector_and_api.py:192,3626-3632`; `README.md:7-34,92-101`. | Distinzione tra 409 preflight e 500 staging/sicurezza. Nessuna modifica funzionale al resolver 3.1.4. |
+
+---
+
+## Novità della Versione 3.1.4 (Schema DB v19)
+
+- Corretto il no-op silenzioso del cleanup quando i path artifact legacy nel DB
+  sono relativi. I path relativi sono risolti solo tramite candidati confinati
+  in `ARTIFACTS_DIR`; se almeno un path relativo non è risolvibile in sicurezza,
+  il preflight interrompe l'operazione prima del commit e risponde `409`.
+- Il crawler risolve la root artifact prima di costruire i path: le nuove scansioni
+  salvano in DB path assoluti e normalizzati, anche con `ARTIFACTS_DIR` relativa.
+- Path assoluti inesistenti sono registrati e ignorati; i path relativi legacy
+  irrisolti sono invece bloccanti. Il preflight registra conteggi e un campione
+  dei path con il relativo motivo. Path condivisi e protetti mantengono le policy
+  esistenti.
+- App **3.1.4**, schema **v19** invariato, nessuna migrazione e nessuna tabella,
+  colonna o campo API nuovo. Una purga fallita dopo il commit mantiene la normale
+  risposta `200`/`204`, registra `cleanup_pending` nei log e lascia lo staging
+  alla recovery; non esiste un campo API `cleanup_pending`.
+- Asset CSS/JS aggiornati a `?v=3.1.4`; nessuna modifica UI e `tailwind.css` non
+  viene rigenerato.
+- Rollback app-only 3.1.4 → 3.1.3: prima completare la recovery o l'intervento
+  manuale sugli staging. La v3.1.3 non esegue il preflight dei path relativi e
+  può tornare al no-op silenzioso; non rimuovere staging/manifest e non eseguire
+  downgrade dello schema.
+
+### Tracciabilità requisiti 3.1.4
+
+| Requisito | File e impatto API/UI | Impatto DB / migrazione | Test e criterio di accettazione | Rollback |
+|---|---|---|---|---|
+| WS-314-PATH-ARTIFACTS | `config.py`, `crawler.py`, `artifact_cleanup.py`; nessun cambio UI o risposta API. | Nessuno; schema v19 e manifest invariati, nessuna migrazione. | Root assoluta; nuovi path DB assoluti; path relativi legacy risolti solo dentro `ARTIFACTS_DIR`. | Ripristino app-only dopo recovery; mantenere staging. |
+| WS-314-PREFLIGHT | `artifact_cleanup.py`, `sites.py`; `409` pre-commit senza nuovi campi API. | Nessuno; nessuna migrazione. | Relativo irrisolto: righe e file intatti, nessuno staging; relativo valido: cleanup eseguito. | Ripristinare codice solo dopo verifica degli artifact legacy. |
+| WS-314-README | `README.md`; documentazione, nessun impatto API/UI. | Nessuno; nessuna migrazione. | Versione, matrice transazione, rollback e compatibilità path coerenti. | Ripristino del solo README. |
+
+---
+
+## Novità della Versione 3.1.3 (Schema DB v19)
+
+- Corretta la documentazione e la transazione di pulizia degli artifact:
+  l'applicazione crea uno staging `.cleanup-*` con manifest, sposta i file
+  rimovibili, committa il database e solo dopo purga lo staging.
+- Se il commit DB fallisce, il rollback ripristina i file ai path originali e
+  rimuove lo staging quando il ripristino è completo. Nessun artifact viene
+  eliminato per un fallimento del commit.
+- Se il commit riesce ma la purga fallisce, il DB resta committato, gli artifact
+  residui rimangono in staging e viene registrato `cleanup_pending`. La recovery
+  all'avvio riprende la purga; se fallisce una recovery pre-commit, ripristina
+  invece i file. Non viene aggiunto un campo API `cleanup_pending`.
+- Il manifest atomico contiene operazione, sito, scansioni e path relativi.
+  Directory `.cleanup-*` senza manifest valido non vengono cancellate
+  automaticamente: sono registrate per verifica manuale. Un crash dopo una purga
+  parziale non recupera i file già eliminati, ma i file ancora in staging sono
+  recuperati al riavvio.
+- App **3.1.3**, schema **v19** invariato, nessuna migrazione; asset cache-buster
+  CSS/JS aggiornati a `?v=3.1.3`.
+- Rollback app-only 3.1.3 → 3.1.2: prima completare la recovery con la v3.1.3 o
+  un intervento manuale documentato. Non eliminare directory `.cleanup-*` o
+  manifest: il codice v3.1.2 non li riconosce. Anche le directory legacy senza
+  manifest vanno lasciate per verifica manuale, non purgate automaticamente.
+
+### Matrice transazione artifact (aggiornata in 3.1.4)
+
+| Transazione / esito | DB | Artifact | API |
+|---|---|---|---|
+| Errore stage/sicurezza staging (3.1.5) | Invariato | Move parziali ripristinati; staging rimosso se completo, altrimenti resta per recovery | 500 |
+| Path relativo non risolto (3.1.4) | Nessuna cancellazione; commit non eseguito | File intatti; nessuno staging | 409 Conflict |
+| Errore commit | Rollback; invariato | Ripristinati ai path originali; staging rimosso se completo | 500 |
+| Commit OK + purge OK | Cancellazione committata | Staging e file rimossi; file condivisi preservati | 200 cleanup / 204 sito |
+| Commit OK + purge error | Cancellazione committata | Residui restano nello staging; recovery al riavvio | 200 cleanup / 204 sito |
+| Crash prima del commit | Righe target presenti | Recovery ripristina lo staging | Nessuna risposta; recovery al riavvio |
+| Crash dopo il commit | Righe target assenti | Recovery purga lo staging | Nessuna risposta; recovery al riavvio |
+| Purga parziale | Cancellazione committata | File già purgati non recuperabili; residui in staging e recovery ripetibile | 200 cleanup / 204 sito |
+
+### Tracciabilità requisiti 3.1.3
+
+| Requisito | File e impatto API/UI | Impatto DB / migrazione | Test e criterio di accettazione | Rollback |
+|---|---|---|---|---|
+| WS-313-README | `README.md`; documentazione, nessun impatto API/UI. | Nessuno; nessuna migrazione. | Controllo versione, matrice e coerenza delle frasi restore/purge. | Ripristino del solo README. |
+| WS-313-ARTIFACT-TRANSACTION | `artifact_cleanup.py`, `sites.py`; cleanup resta 200 e delete sito 204 anche con purge pendente; nessuna UI. | Nessuno; nessuna migrazione. | Commit fallito ripristina file; purge fallita conserva staging e registra `cleanup_pending`. | Recovery v3.1.3 prima del rollback codice. |
+| WS-313-RECOVERY | `artifact_cleanup.py`, `main.py`; recovery all'avvio, nessun endpoint o UI nuovo. | Legge solo tabelle esistenti; schema v19, nessuna migrazione. | Crash prima/dopo commit, staging ignoto, manifest invalido e idempotenza. | Non rimuovere `.cleanup-*`; recovery v3.1.3 o intervento manuale. |
+
+---
+
+## Novità della Versione 3.1.2 (Schema DB v19)
+
+- Per `autonomous_evidence_only`, un'evidenza security grave produce sempre il
+  verdetto pagina SUSPICIOUS, anche senza invocare il modello semantico. Un
+  risultato DEFACED resta prioritario; l'override, il motivo, l'esito semantico
+  originale e l'esito del fallback sono tracciati nel JSON `security_check`.
+  L'override impedisce la promozione automatica della baseline e viene neutralizzato
+  dopo un'approvazione manuale.
+- La nuova policy `severe_only_llm` (**Solo evidenze gravi con LLM**) invoca il
+  fallback solo in presenza di evidenze gravi. Il suo verdetto determina l'esito
+  security (CLEAN è mappato a COHERENT); un errore è fail-closed SUSPICIOUS.
+  DEFACED semantico non viene degradato. Informativi, rimozioni e analisi
+  incomplete non avviano il fallback né impongono da soli SUSPICIOUS. Una risposta
+  CLEAN del fallback può consentire la promozione automatica alle condizioni
+  configurate per il sito.
+- Cleanup dello storico e cancellazione sito rimuovono artifact solo se non
+  referenziati da altre scansioni o baseline. I path sono confinati in
+  `ARTIFACTS_DIR`; path non sicuri e symlink sono ignorati, le scansioni in corso
+  e quelle protette da baseline sono preservate. Il nuovo flusso stage → commit
+  DB → purge ripristina gli artifact su rollback e conserva in staging quelli
+  non purgati dopo un commit riuscito.
+- Lo schema resta **v19**: nessuna migrazione o modifica alle colonne. La policy
+  è un nuovo valore stringa compatibile con la colonna esistente. Per rollback
+  del codice alla v3.1.1, prima convertire i siti che usano `severe_only_llm` a
+  una policy supportata (per esempio `autonomous_evidence_only`); non eseguire
+  downgrade dello schema. Aggiornare in deploy asset cache-buster a v3.1.2.
+
+### Tracciabilità requisiti 3.1.2
+
+| Requisito | Implementazione e impatto | DB / rollback | Verifica e criterio di accettazione |
+|---|---|---|---|
+| WS-312-R1 | `security_check.py`, `scanner_service.py`, `scans.py`; verdict, audit JSON e approvazione baseline. | Nessuna modifica DB; JSON esistente. | Test semantic COHERENT/DEFACED e fallback CLEAN/SUSPICIOUS/errore; nessuna promozione su override. |
+| WS-312-R2 | `security_check.py`, `scanner_service.py`, `schemas/site.py`, `index.html`, `app.js`; nuova opzione API/UI. | Schema v19 invariato; prima di rollback convertire il valore nuovo. | Roundtrip POST/PATCH, valore invalido 422, fallback solo sui severi e fail-closed. |
+| WS-312-R3 | `artifact_cleanup.py`, `sites.py`; cleanup storico e delete sito. | Nessuna modifica DB; rollback DB → restore, commit OK → purge post-commit, purge fallita → staging recuperabile. | Test file condivisi/protetti e transazione WS-313; nessuna perdita per rollback. |
+| WS-312-R4 | `main.py`, template asset, test e README. | `TARGET_SCHEMA_VERSION = 19`; nessuna migrazione. | `/health` v3.1.2, asset CSS/JS con `?v=3.1.2`, suite test. |
 
 ---
 

@@ -347,6 +347,62 @@ async def execute_scan_background(scan_id: int) -> None:
                 if await cancel_if_requested():
                     return
 
+            if security_report and security_report["severe"]:
+                policy = site.security_check_policy
+                original_semantic_verdict = llm_verdict
+                if semantic_invoked:
+                    security_report["semantic_llm_verdict"] = original_semantic_verdict
+
+                if policy == "autonomous_evidence_only":
+                    security_report["severe_override"] = True
+                    security_report["llm_override_reason"] = (
+                        "Evidenza security grave: la policy impone almeno SUSPICIOUS; "
+                        "DEFACED mantiene la priorità."
+                    )
+                    security_report["force_suspicious"] = True
+                    if original_semantic_verdict != "DEFACED":
+                        llm_verdict = "SUSPICIOUS"
+                        llm_risk_score = 100
+                        explanation = (
+                            "Verdetto SUSPICIOUS imposto da un'evidenza security grave; "
+                            "non è una decisione del modello semantico."
+                        )
+                        llm_reasoning = (
+                            f"{llm_reasoning} {explanation}".strip()
+                            if llm_reasoning
+                            else explanation
+                        )
+                elif policy == "severe_only_llm":
+                    fallback_verdict = security_report.get("fallback_verdict")
+                    fallback_failed = bool(security_report.get("fallback_error"))
+                    if original_semantic_verdict == "DEFACED":
+                        llm_verdict = "DEFACED"
+                        explanation = (
+                            "DEFACED del modello semantico mantenuto; l'esito del fallback "
+                            "security è conservato separatamente."
+                        )
+                    elif fallback_failed or fallback_verdict not in {"CLEAN", "SUSPICIOUS"}:
+                        llm_verdict = "SUSPICIOUS"
+                        llm_risk_score = 100
+                        security_report["requires_review"] = True
+                        security_report["requires_review_with_removals"] = True
+                        explanation = (
+                            "Evidenza security grave: il fallback security non ha prodotto "
+                            "un verdetto valido; SUSPICIOUS imposto in modalità fail-closed."
+                        )
+                    else:
+                        llm_verdict = "COHERENT" if fallback_verdict == "CLEAN" else "SUSPICIOUS"
+                        llm_risk_score = 0 if llm_verdict == "COHERENT" else 100
+                        explanation = (
+                            "Verdetto determinato dal fallback security per evidenza grave: "
+                            f"{fallback_verdict}."
+                        )
+                    llm_reasoning = (
+                        f"{llm_reasoning} {explanation}".strip()
+                        if llm_reasoning
+                        else explanation
+                    )
+
             page_result = ScanPageResult(
                 scan_id=scan.id,
                 page_url=artifact.page_url,
@@ -379,9 +435,17 @@ async def execute_scan_background(scan_id: int) -> None:
             db.add(page_result)
             if artifact.language not in scan.languages_used:
                 scan.languages_used.append(artifact.language)
+            severe_clean_fallback = bool(
+                security_report
+                and site.security_check_policy == "severe_only_llm"
+                and security_report["severe"]
+                and security_report.get("fallback_verdict") == "CLEAN"
+                and not security_report.get("fallback_error")
+                and llm_verdict == "COHERENT"
+            )
             if (
                 site.save_coherent_as_baseline
-                and evaluation.should_invoke_llm
+                and (evaluation.should_invoke_llm or severe_clean_fallback)
                 and llm_verdict == "COHERENT"
                 and not (security_report and security_report["force_suspicious"])
                 and not evaluation.is_baseline_created

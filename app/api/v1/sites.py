@@ -7,6 +7,7 @@ from sqlalchemy import delete, desc, func, or_, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.locales import (
     DEFAULT_RANDOM_LANGUAGES_COUNT,
@@ -36,6 +37,12 @@ from app.schemas.site import (
     _validate_cron_fields,
 )
 from app.services.crawler import normalize_fixed_pages, normalize_never_monitor_pages
+from app.services.artifact_cleanup import (
+    ArtifactCleanup,
+    ArtifactCleanupBusy,
+    ArtifactCleanupError,
+    ArtifactCleanupPreflightError,
+)
 from app.services.scanner_service import (
     create_scan_execution,
     execute_scan_background,
@@ -220,73 +227,128 @@ def cleanup_site_history(
     _: AuthenticatedUser = Depends(require_roles(["Admin"])),
 ) -> CleanupHistoryResponse:
     """Atomically delete eligible scan history while preserving baseline-bearing scans."""
-    site = db.get(MonitoredSite, site_id)
-    if site is None:
-        raise HTTPException(status_code=404, detail=f"MonitoredSite {site_id} not found.")
-
-    query = select(ScanExecution).where(ScanExecution.site_id == site_id)
-    if payload.mode == "selected":
-        query = query.where(ScanExecution.id.in_(payload.scan_ids or []))
-    scans = db.execute(
-        query.order_by(ScanExecution.id.asc()).with_for_update()
-    ).scalars().all()
-    if payload.mode == "selected" and len(scans) != len(payload.scan_ids or []):
-        raise HTTPException(
-            status_code=404,
-            detail="Una o più scansioni selezionate non appartengono al sito o non esistono.",
-        )
-
-    protected_scan_ids = _protected_scan_ids(db, site_id)
-    requested_scan_ids = [scan.id for scan in scans]
-    protected_candidate_ids = [
-        scan.id
-        for scan in scans
-        if scan.status != "RUNNING" and scan.id in protected_scan_ids
-    ]
-    protected_page_urls: set[str] = set()
-    if protected_candidate_ids:
-        protected_page_urls = set(
-            db.execute(
-                select(ScanPageResult.page_url)
-                .where(
-                    ScanPageResult.scan_id.in_(protected_candidate_ids),
-                    _baseline_source_predicate(site_id),
-                )
-                .distinct()
-            ).scalars()
-        )
-    skipped_protected = 0
-    skipped_running = 0
-    deleted = 0
-    for scan in scans:
-        if scan.status == "RUNNING":
-            skipped_running += 1
-            continue
-        if scan.id in protected_scan_ids:
-            skipped_protected += 1
-            continue
-        db.delete(scan)
-        deleted += 1
-
-    try:
-        db.commit()
-    except SQLAlchemyError as exc:
-        db.rollback()
-        logger.exception("History cleanup failed for site %s.", site_id)
-        raise HTTPException(
-            status_code=500,
-            detail="Impossibile completare la pulizia dello storico.",
-        ) from exc
-
-    return CleanupHistoryResponse(
+    artifact_cleanup = ArtifactCleanup(
+        db,
         site_id=site_id,
-        mode=payload.mode,
-        requested=len(requested_scan_ids),
-        deleted=deleted,
-        skipped_protected=skipped_protected,
-        skipped_running=skipped_running,
-        protected_pages=len(protected_page_urls),
+        scan_ids=set(),
+        artifacts_dir=get_settings().artifacts_base_path,
     )
+    try:
+        artifact_cleanup.acquire()
+    except ArtifactCleanupBusy as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Pulizia artifact già in corso; riprovare più tardi.",
+        ) from exc
+    try:
+        site = db.execute(
+            select(MonitoredSite)
+            .where(MonitoredSite.id == site_id)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if site is None:
+            raise HTTPException(status_code=404, detail=f"MonitoredSite {site_id} not found.")
+
+        query = select(ScanExecution).where(ScanExecution.site_id == site_id)
+        if payload.mode == "selected":
+            query = query.where(ScanExecution.id.in_(payload.scan_ids or []))
+        scans = db.execute(
+            query.order_by(ScanExecution.id.asc()).with_for_update()
+        ).scalars().all()
+        if payload.mode == "selected" and len(scans) != len(payload.scan_ids or []):
+            raise HTTPException(
+                status_code=404,
+                detail="Una o più scansioni selezionate non appartengono al sito o non esistono.",
+            )
+
+        protected_scan_ids = _protected_scan_ids(db, site_id)
+        requested_scan_ids = [scan.id for scan in scans]
+        protected_candidate_ids = [
+            scan.id
+            for scan in scans
+            if scan.status != "RUNNING" and scan.id in protected_scan_ids
+        ]
+        protected_page_urls: set[str] = set()
+        if protected_candidate_ids:
+            protected_page_urls = set(
+                db.execute(
+                    select(ScanPageResult.page_url)
+                    .where(
+                        ScanPageResult.scan_id.in_(protected_candidate_ids),
+                        _baseline_source_predicate(site_id),
+                    )
+                    .distinct()
+                ).scalars()
+            )
+        skipped_protected = 0
+        skipped_running = 0
+        deletable_scan_ids: set[int] = set()
+        for scan in scans:
+            if scan.status == "RUNNING":
+                skipped_running += 1
+            elif scan.id in protected_scan_ids:
+                skipped_protected += 1
+            else:
+                deletable_scan_ids.add(scan.id)
+
+        artifact_cleanup.scan_ids = deletable_scan_ids
+        try:
+            artifact_cleanup.stage()
+            for scan in scans:
+                if scan.id in deletable_scan_ids:
+                    db.delete(scan)
+            db.commit()
+        except ArtifactCleanupPreflightError as exc:
+            db.rollback()
+            artifact_cleanup.restore()
+            logger.warning(
+                "History cleanup preflight rejected for site %s: %s", site_id, exc
+            )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Pulizia interrotta: alcuni artifact hanno path relative non "
+                    "risolvibili. Nessuna scansione è stata eliminata."
+                ),
+            ) from exc
+        except ArtifactCleanupError as exc:
+            db.rollback()
+            artifact_cleanup.restore()
+            logger.exception(
+                "History cleanup staging failed for site %s.", site_id
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Impossibile completare la pulizia dello storico.",
+            ) from exc
+        except (OSError, SQLAlchemyError) as exc:
+            db.rollback()
+            artifact_cleanup.restore()
+            logger.exception("History cleanup failed for site %s.", site_id)
+            raise HTTPException(
+                status_code=500,
+                detail="Impossibile completare la pulizia dello storico.",
+            ) from exc
+
+        try:
+            if artifact_cleanup.purge_staged():
+                artifact_cleanup.finalize()
+            else:
+                logger.error("cleanup_pending: history cleanup for site %s.", site_id)
+        except Exception:
+            logger.exception("cleanup_pending: history cleanup for site %s.", site_id)
+
+        return CleanupHistoryResponse(
+            site_id=site_id,
+            mode=payload.mode,
+            requested=len(requested_scan_ids),
+            deleted=len(deletable_scan_ids),
+            skipped_protected=skipped_protected,
+            skipped_running=skipped_running,
+            protected_pages=len(protected_page_urls),
+        )
+    finally:
+        artifact_cleanup.release()
 
 
 @router.post(
@@ -504,18 +566,90 @@ def delete_site(
     _: AuthenticatedUser = Depends(require_roles(["Admin"])),
 ) -> Response:
     """Delete a monitored site along with all associated baselines, scans, and results."""
-    site = db.execute(
-        select(MonitoredSite).where(MonitoredSite.id == site_id)
-    ).scalar_one_or_none()
-    if site is None:
+    artifact_cleanup = ArtifactCleanup(
+        db,
+        site_id=site_id,
+        scan_ids=set(),
+        delete_site=True,
+        artifacts_dir=get_settings().artifacts_base_path,
+    )
+    try:
+        artifact_cleanup.acquire()
+    except ArtifactCleanupBusy as exc:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"MonitoredSite {site_id} not found.",
-        )
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Pulizia artifact già in corso; riprovare più tardi.",
+        ) from exc
+    try:
+        site = db.execute(
+            select(MonitoredSite)
+            .where(MonitoredSite.id == site_id)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if site is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"MonitoredSite {site_id} not found.",
+            )
 
-    sentinel_scheduler.remove_site_job(site.id)
-    db.delete(site)
-    db.commit()
+        scans = db.execute(
+            select(ScanExecution).where(ScanExecution.site_id == site_id).with_for_update()
+        ).scalars().all()
+        if any(scan.status == "RUNNING" for scan in scans):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Impossibile eliminare un sito con una scansione in corso.",
+            )
+        artifact_cleanup.scan_ids = {scan.id for scan in scans}
+        try:
+            artifact_cleanup.stage()
+            db.delete(site)
+            db.commit()
+        except ArtifactCleanupPreflightError as exc:
+            db.rollback()
+            artifact_cleanup.restore()
+            logger.warning(
+                "Site deletion preflight rejected for site %s: %s", site_id, exc
+            )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Cancellazione interrotta: alcuni artifact hanno path relative "
+                    "non risolvibili. Il sito non è stato eliminato."
+                ),
+            ) from exc
+        except ArtifactCleanupError as exc:
+            db.rollback()
+            artifact_cleanup.restore()
+            logger.exception(
+                "Site deletion staging failed for site %s.", site_id
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=(
+                    "Impossibile completare la cancellazione del sito e dei "
+                    "relativi artifact."
+                ),
+            ) from exc
+        except (OSError, SQLAlchemyError) as exc:
+            db.rollback()
+            artifact_cleanup.restore()
+            logger.exception("Site deletion failed for site %s.", site_id)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Impossibile completare la cancellazione del sito e dei relativi artifact.",
+            ) from exc
+
+        try:
+            if artifact_cleanup.purge_staged():
+                artifact_cleanup.finalize()
+            else:
+                logger.error("cleanup_pending: site deletion for site %s.", site_id)
+        except Exception:
+            logger.exception("cleanup_pending: site deletion for site %s.", site_id)
+    finally:
+        artifact_cleanup.release()
+    sentinel_scheduler.remove_site_job(site_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

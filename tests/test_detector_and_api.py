@@ -20,7 +20,7 @@ from PIL import Image
 from pydantic import ValidationError
 from playwright.sync_api import sync_playwright
 from sqlalchemy import func, inspect, select, text
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 from itsdangerous import TimestampSigner
 
@@ -189,7 +189,7 @@ def test_help_readme_is_available_to_authenticated_users(
 ) -> None:
     response = client.get("/api/v1/help/readme")
     assert response.status_code == 200
-    assert response.json()["content"].startswith("# OGS Web Integrity Sentinel (v3.1.1)")
+    assert response.json()["content"].startswith("# OGS Web Integrity Sentinel (v3.1.5)")
 
     _set_signed_session_cookie(
         client,
@@ -674,7 +674,10 @@ def test_stamped_v19_repairs_short_column_without_overwriting_policy(tmp_path: P
 
 
 def test_site_security_policy_api_roundtrip(client: TestClient) -> None:
-    for policy in ("disabled", "evidence_only", "autonomous", "autonomous_evidence_only"):
+    for policy in (
+        "disabled", "evidence_only", "severe_only_llm", "autonomous",
+        "autonomous_evidence_only",
+    ):
         response = client.post("/api/v1/sites", json={
             "name": f"Security {policy}", "root_url": f"https://{policy}.example",
             "security_check_policy": policy,
@@ -683,10 +686,20 @@ def test_site_security_policy_api_roundtrip(client: TestClient) -> None:
         site = response.json()
         assert site["security_check_policy"] == policy
         path = f"/api/v1/sites/{site['id']}"
+        assert client.patch(path, json={"security_check_policy": policy}).json()["security_check_policy"] == policy
         assert client.patch(path, json={"name": "Updated"}).json()["security_check_policy"] == policy
         assert client.get(path).json()["security_check_policy"] == policy
         assert client.patch(path, json={"security_check_policy": "invalid"}).status_code == 422
         assert client.patch(path, json={"security_check_policy": None}).status_code == 422
+    invalid_create = client.post(
+        "/api/v1/sites",
+        json={
+            "name": "Invalid security policy",
+            "root_url": "https://invalid-policy.example",
+            "security_check_policy": "invalid",
+        },
+    )
+    assert invalid_create.status_code == 422
     default = client.post("/api/v1/sites", json={
         "name": "Default security", "root_url": "https://default-security.example",
     })
@@ -1208,8 +1221,46 @@ def _add_cleanup_scan(
     return scan
 
 
+def _materialize_relative_artifacts(db_session: Session, root: Path) -> None:
+    root = root.resolve()
+    path_fields = (
+        "raw_html_path",
+        "normalized_text_path",
+        "screenshot_path",
+        "diff_patch_path",
+        "baseline_raw_html_path",
+        "baseline_normalized_text_path",
+        "baseline_screenshot_path",
+    )
+    records = [
+        *db_session.scalars(select(ScanPageResult)).all(),
+        *db_session.scalars(select(PageBaseline)).all(),
+    ]
+    for record in records:
+        for field in path_fields:
+            raw_path = getattr(record, field, None)
+            if not isinstance(raw_path, str) or not raw_path:
+                continue
+            relative = Path(raw_path)
+            if (
+                relative.is_absolute()
+                or raw_path not in {relative.as_posix(), str(relative)}
+                or ".." in relative.parts
+                or "." in relative.parts
+            ):
+                continue
+            artifact = (root / relative).resolve()
+            if not artifact.is_relative_to(root):
+                continue
+            artifact.parent.mkdir(parents=True, exist_ok=True)
+            if not artifact.exists():
+                artifact.write_text("test artifact", encoding="utf-8")
+
+
 def test_cleanup_all_preserves_current_and_historical_baselines(
-    client: TestClient, db_session: Session,
+    client: TestClient,
+    db_session: Session,
+    test_settings: Settings,
 ) -> None:
     site_response = client.post(
         "/api/v1/sites",
@@ -1300,6 +1351,9 @@ def test_cleanup_all_preserves_current_and_historical_baselines(
         ]
     )
     db_session.commit()
+    _materialize_relative_artifacts(
+        db_session, Path(test_settings.ARTIFACTS_DIR)
+    )
     current_id = current_scan.id
     legacy_current_id = legacy_current_scan.id
     promoted_id = promoted_scan.id
@@ -1404,6 +1458,9 @@ def test_cleanup_selected_is_admin_only_and_limited_to_selected_ids(
         )
     )
     db_session.commit()
+    _materialize_relative_artifacts(
+        db_session, Path(test_settings.ARTIFACTS_DIR)
+    )
     protected_id, selected_id, untouched_id = (
         protected_scan.id,
         selected_scan.id,
@@ -1584,6 +1641,9 @@ def test_delete_site_baselines_is_admin_scoped_idempotent_and_preserves_history(
         ordinary_scan.id: True,
         running_scan.id: False,
     }
+    _materialize_relative_artifacts(
+        db_session, Path(test_settings.ARTIFACTS_DIR)
+    )
     cleanup = client.post(
         f"/api/v1/sites/{site_id}/cleanup-history", json={"mode": "all"}
     )
@@ -2142,6 +2202,12 @@ def test_scanner_coherent_baseline_conditions(
         ("autonomous_evidence_only", '<script>eval("x")</script>', "COHERENT", "CLEAN", "SUSPICIOUS", False),
         ("autonomous_evidence_only", '<script>eval("x")</script>', "COHERENT", "ERROR", "SUSPICIOUS", False),
         ("autonomous_evidence_only", '<a href="https://other.example/">link</a>', "SUSPICIOUS", "CLEAN", "SUSPICIOUS", False),
+        ("severe_only_llm", '<script>eval("x")</script>', "COHERENT", "CLEAN", "COHERENT", True),
+        ("severe_only_llm", '<script>eval("x")</script>', "SUSPICIOUS", "CLEAN", "COHERENT", True),
+        ("severe_only_llm", '<script>eval("x")</script>', "COHERENT", "SUSPICIOUS", "SUSPICIOUS", False),
+        ("severe_only_llm", '<script>eval("x")</script>', "COHERENT", "ERROR", "SUSPICIOUS", False),
+        ("severe_only_llm", '<script>eval("x")</script>', "DEFACED", "ERROR", "DEFACED", False),
+        ("autonomous_evidence_only", '<script>eval("x")</script>', "DEFACED", "CLEAN", "DEFACED", False),
         ],
 )
 def test_scanner_security_decision_precedes_promotion(
@@ -2187,15 +2253,26 @@ def test_scanner_security_decision_precedes_promotion(
         assert fallback_mock.await_count == int(
             (policy == "autonomous" and "<a " in extra)
             or (policy == "autonomous_evidence_only" and "eval(" in extra)
+            or (policy == "severe_only_llm" and "eval(" in extra)
         )
         if fallback == "ERROR" and fallback_mock.await_count:
             assert row.security_check["fallback_error"] == "TimeoutError"
+        if policy == "autonomous_evidence_only" and "eval(" in extra:
+            assert row.llm_verdict == expected
+            assert row.security_check["severe_override"] is True
+            assert row.security_check["semantic_llm_verdict"] == semantic
+        if policy == "severe_only_llm" and "eval(" in extra:
+            assert row.llm_verdict == expected
+            assert row.security_check["semantic_llm_verdict"] == semantic
+            assert row.security_check["force_suspicious"] is False
     assert db_session.get(ScanExecution, scan.id).overall_verdict == (
         "ALERT" if expected == "DEFACED" else "WARNING" if expected == "SUSPICIOUS" else "CLEAN"
     )
 
 
-@pytest.mark.parametrize("policy", ["autonomous_evidence_only", "evidence_only"])
+@pytest.mark.parametrize(
+    "policy", ["autonomous_evidence_only", "evidence_only", "severe_only_llm"]
+)
 def test_scanner_removal_alone_does_not_invoke_security_fallback(
     db_session: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, policy: str,
 ) -> None:
@@ -2220,6 +2297,219 @@ def test_scanner_removal_alone_does_not_invoke_security_fallback(
     assert result is not None and result.security_check["removed"]
     assert not result.security_check["force_suspicious"] and result.final_verdict != "SUSPICIOUS"
     fallback.assert_not_awaited()
+
+
+def test_cleanup_and_site_delete_preserve_shared_files_and_remove_unreferenced_artifacts(
+    client: TestClient,
+    db_session: Session,
+    test_settings: Settings,
+) -> None:
+    root = Path(test_settings.ARTIFACTS_DIR)
+    site = MonitoredSite(name="Artifact cleanup", root_url="https://artifact-cleanup.test")
+    other_site = MonitoredSite(name="Artifact consumer", root_url="https://artifact-consumer.test")
+    db_session.add_all([site, other_site])
+    db_session.commit()
+
+    scan_dir = root / f"site_{site.id}" / "scan_1"
+    private_raw = scan_dir / "raw.html"
+    private_diff = scan_dir / "diff.patch"
+    shared_norm = scan_dir / "normalized.txt"
+    protected_raw = root / f"site_{site.id}" / "scan_2" / "raw.html"
+    for path in (private_raw, private_diff, shared_norm, protected_raw):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("test artifact", encoding="utf-8")
+
+    removable = _add_cleanup_scan(
+        db_session, site.id, "COMPLETED", f"{site.root_url}/removable",
+        raw_html_path=private_raw.as_posix(),
+        normalized_text_path=shared_norm.as_posix(),
+        screenshot_path=(scan_dir / "screenshot.png").as_posix(),
+    )
+    removable_result = db_session.scalar(
+        select(ScanPageResult).where(ScanPageResult.scan_id == removable.id)
+    )
+    assert removable_result is not None
+    removable_result.diff_patch_path = private_diff.as_posix()
+    outside_file = root.parent / "artifact-outside-base.html"
+    traversal_target = root.parent / "artifact-traversal-target.html"
+    outside_file.write_text("outside", encoding="utf-8")
+    traversal_target.write_text("traversal", encoding="utf-8")
+    removable_result.baseline_raw_html_path = outside_file.as_posix()
+    removable_result.baseline_normalized_text_path = (
+        f"{root.as_posix()}/../{traversal_target.name}"
+    )
+    protected = _add_cleanup_scan(
+        db_session, site.id, "COMPLETED", f"{site.root_url}/protected",
+        raw_html_path=protected_raw.as_posix(),
+        normalized_text_path=(protected_raw.parent / "normalized.txt").as_posix(),
+        screenshot_path=(protected_raw.parent / "screenshot.png").as_posix(),
+    )
+    db_session.add(
+        PageBaseline(
+            site_id=site.id,
+            page_url=f"{site.root_url}/protected",
+            language="en-US",
+            content_hash="protected-hash",
+            raw_html_path=protected_raw.as_posix(),
+            normalized_text_path=(protected_raw.parent / "normalized.txt").as_posix(),
+            screenshot_path=(protected_raw.parent / "screenshot.png").as_posix(),
+        )
+    )
+    external = _add_cleanup_scan(
+        db_session, other_site.id, "COMPLETED", f"{other_site.root_url}/shared",
+        raw_html_path=shared_norm.as_posix(),
+        normalized_text_path=(root / f"site_{other_site.id}" / "scan_1" / "normalized.txt").as_posix(),
+        screenshot_path=(root / f"site_{other_site.id}" / "scan_1" / "screenshot.png").as_posix(),
+    )
+    db_session.commit()
+
+    cleanup = client.post(
+        f"/api/v1/sites/{site.id}/cleanup-history", json={"mode": "all"}
+    )
+    assert cleanup.status_code == 200
+    assert cleanup.json()["deleted"] == 1
+    assert cleanup.json()["skipped_protected"] == 1
+    db_session.expire_all()
+    assert db_session.get(ScanExecution, removable.id) is None
+    assert db_session.get(ScanExecution, protected.id) is not None
+    assert db_session.get(ScanExecution, external.id) is not None
+    assert not private_raw.exists() and not private_diff.exists()
+    assert shared_norm.exists() and protected_raw.exists()
+    assert outside_file.exists() and traversal_target.exists()
+
+    delete_response = client.delete(f"/api/v1/sites/{site.id}")
+    assert delete_response.status_code == 204
+    db_session.expire_all()
+    assert db_session.get(MonitoredSite, site.id) is None
+    assert db_session.get(ScanExecution, external.id) is not None
+    assert shared_norm.exists()
+
+    disposable = MonitoredSite(
+        name="Disposable artifacts", root_url="https://disposable-artifacts.test"
+    )
+    db_session.add(disposable)
+    db_session.commit()
+    disposable_dir = root / f"site_{disposable.id}" / "scan_1"
+    disposable_file = disposable_dir / "raw.html"
+    disposable_file.parent.mkdir(parents=True, exist_ok=True)
+    disposable_file.write_text("private", encoding="utf-8")
+    _add_cleanup_scan(
+        db_session, disposable.id, "COMPLETED", disposable.root_url,
+        raw_html_path=disposable_file.as_posix(),
+        normalized_text_path=(disposable_dir / "normalized.txt").as_posix(),
+        screenshot_path=(disposable_dir / "screenshot.png").as_posix(),
+    )
+    db_session.commit()
+    assert client.delete(f"/api/v1/sites/{disposable.id}").status_code == 204
+    assert not (root / f"site_{disposable.id}").exists()
+
+
+def test_cleanup_commit_failure_restores_artifacts(
+    client: TestClient,
+    db_session: Session,
+    test_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    site = MonitoredSite(name="Cleanup rollback", root_url="https://cleanup-rollback.test")
+    db_session.add(site)
+    db_session.commit()
+    scan_dir = Path(test_settings.ARTIFACTS_DIR) / f"site_{site.id}" / "scan_1"
+    raw_file = scan_dir / "raw.html"
+    raw_file.parent.mkdir(parents=True, exist_ok=True)
+    raw_file.write_text("test artifact", encoding="utf-8")
+    scan = _add_cleanup_scan(
+        db_session, site.id, "COMPLETED", site.root_url,
+        raw_html_path=raw_file.as_posix(),
+        normalized_text_path=(scan_dir / "normalized.txt").as_posix(),
+        screenshot_path=(scan_dir / "screenshot.png").as_posix(),
+    )
+    db_session.commit()
+
+    def fail_commit() -> None:
+        assert not raw_file.exists()
+        staging_dirs = list(Path(test_settings.ARTIFACTS_DIR).glob(".cleanup-*"))
+        assert len(staging_dirs) == 1
+        assert (staging_dirs[0] / "cleanup-manifest.json").is_file()
+        raise SQLAlchemyError("simulated commit failure")
+
+    monkeypatch.setattr(db_session, "commit", fail_commit)
+    response = client.post(
+        f"/api/v1/sites/{site.id}/cleanup-history", json={"mode": "all"}
+    )
+    assert response.status_code == 500
+    db_session.expire_all()
+    assert db_session.get(ScanExecution, scan.id) is not None
+    assert raw_file.is_file()
+    assert not list(Path(test_settings.ARTIFACTS_DIR).glob(".cleanup-*"))
+    assert "Artifact orfano dopo rollback" not in caplog.text
+
+
+def test_severe_override_without_semantic_call_and_manual_approval_clears_override(
+    client: TestClient,
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    site = MonitoredSite(
+        name="Severe override",
+        root_url="https://severe-override.test",
+        static_language="en-US",
+        save_coherent_as_baseline=True,
+        security_check_policy="autonomous_evidence_only",
+    )
+    db_session.add(site)
+    db_session.commit()
+    old = _make_artifact(
+        tmp_path / "old", site.id, 0, site.root_url, "en-US", "<p>baseline</p>"
+    )
+    detector.evaluate_page_against_baseline(db_session, site, old)
+    scan = scanner_service.create_scan_execution(db_session, site)
+    current = _make_artifact(
+        tmp_path / "new", site.id, scan.id, site.root_url, "en-US",
+        '<script>eval("x")</script>',
+    )
+    monkeypatch.setattr(scanner_service, "crawl_site", AsyncMock(return_value=[current]))
+    monkeypatch.setattr(
+        scanner_service,
+        "evaluate_page_against_baseline",
+        lambda **_: HeuristicEvaluation(
+            is_baseline_created=False,
+            heuristic_changed=True,
+            diff_ratio=20.0,
+            should_invoke_llm=False,
+        ),
+    )
+    monkeypatch.setattr(scanner_service, "SessionLocal", sessionmaker(bind=db_session.get_bind()))
+    semantic = AsyncMock(side_effect=AssertionError("semantic LLM must not run"))
+    fallback = AsyncMock(return_value=LLMSecurityAnalysis(verdict="CLEAN", reasons=["clean"]))
+    monkeypatch.setattr(scanner_service, "analyze_with_qwen", semantic)
+    monkeypatch.setattr(scanner_service, "analyze_security_with_qwen", fallback)
+
+    asyncio.run(scanner_service.execute_scan_background(scan.id))
+    db_session.expire_all()
+    result = db_session.scalar(select(ScanPageResult).where(ScanPageResult.scan_id == scan.id))
+    assert result is not None
+    assert result.llm_invoked is False
+    assert result.llm_verdict == "SUSPICIOUS"
+    assert result.llm_risk_score == 100
+    assert result.final_verdict == "SUSPICIOUS"
+    assert result.security_check["severe_override"] is True
+    assert "evidenza security grave" in result.llm_reasoning.lower()
+    assert result.baseline_promoted is False
+    semantic.assert_not_awaited()
+    fallback.assert_awaited_once()
+
+    approved = client.post(f"/api/v1/scans/pages/{result.id}/approve-baseline")
+    assert approved.status_code == 200
+    db_session.refresh(result)
+    db_session.refresh(db_session.get(ScanExecution, scan.id))
+    assert result.llm_verdict == "COHERENT"
+    assert result.security_check["manually_approved"] is True
+    assert result.security_check["severe_override"] is False
+    assert result.security_check["force_suspicious"] is False
+    assert result.final_verdict == "COHERENT"
+    assert db_session.get(ScanExecution, scan.id).overall_verdict == "CLEAN"
 
 
 def test_scanner_coherent_updates_baseline_before_next_page(
@@ -3330,14 +3620,16 @@ def test_api_v1_languages_site_crud_static_baseline_artifacts_and_random_approva
     test_settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Health check includes version 2.9.14
+    # Health check and static assets expose the current release version.
     health_resp = client.get("/health")
     assert health_resp.status_code == 200
-    assert health_resp.json()["version"] == "3.1.1"
+    assert health_resp.json()["version"] == "3.1.5"
+    assert health_resp.json()["db_schema_version"] == TARGET_SCHEMA_VERSION
 
     index_resp = client.get("/")
     assert index_resp.status_code == 200
-    assert "/static/app.js?v=3.1.1" in index_resp.text
+    assert "/static/tailwind.css?v=3.1.5" in index_resp.text
+    assert "/static/app.js?v=3.1.5" in index_resp.text
 
     # GET /api/v1/sites/languages returns full catalog (must not collide with /{site_id})
     langs_resp = client.get("/api/v1/sites/languages")
@@ -4246,13 +4538,20 @@ def test_smtp_uses_active_environment_settings(
 def test_notification_preview_markup_and_site_field_order(client: TestClient) -> None:
     page_response = client.get("/")
     soup = BeautifulSoup(page_response.text, "html.parser")
+    release_version = client.get("/health").json()["version"]
     assert soup.find(
         "link",
-        attrs={"rel": "stylesheet", "href": "/static/tailwind.css?v=3.1.1"},
+        attrs={"rel": "stylesheet", "href": f"/static/tailwind.css?v={release_version}"},
     ) is not None
     assert "cdn.tailwindcss.com" not in page_response.text
-    tailwind_response = client.get("/static/tailwind.css")
+    tailwind_response = client.get(f"/static/tailwind.css?v={release_version}")
     assert tailwind_response.status_code == 200
+    app_js_response = client.get(f"/static/app.js?v={release_version}")
+    assert app_js_response.status_code == 200
+    assert app_js_response.text.strip()
+    assert soup.find(
+        "script", attrs={"src": f"/static/app.js?v={release_version}"}
+    ) is not None
     tailwind_css = tailwind_response.text
     assert tailwind_css.strip()
     assert all(
@@ -4312,6 +4611,7 @@ def test_notification_preview_markup_and_site_field_order(client: TestClient) ->
     assert security_select.get("class") == static_select.get("class")
     assert [(option.get("value"), option.get_text(strip=True)) for option in security_select.find_all("option")] == [
         ("disabled", "Disabilitato"), ("evidence_only", "Tutte le evidenze"),
+        ("severe_only_llm", "Solo evidenze gravi con LLM"),
         ("autonomous", "Autonomo"), ("autonomous_evidence_only", "Autonomo - solo evidenze gravi"),
     ]
     assert "Pianificazione Scansione (Cron)" in security_select.parent.find_next_sibling("div").get_text()
